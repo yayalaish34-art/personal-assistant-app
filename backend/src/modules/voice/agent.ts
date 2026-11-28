@@ -25,6 +25,21 @@ import { CATEGORY_OSM_TAGS } from './places-index.js';
  * The one way past the "too close to an event with no place" check. Only
  * after the user, told about that event, said to book it anyway.
  */
+/**
+ * A place found by name this far from the user is far likelier misheard than
+ * meant. "קריית אונו" came through as "Crea Tono", which the map put in Japan,
+ * 9,057 km away — and she read out Japanese shops at "a 2-minute walk".
+ * Israel end to end is under 500 km, so anything past it is asked about.
+ */
+const FAR_PLACE_KM = 500;
+
+const CONFIRMED_FAR_HELP =
+  'Set true ONLY when you already told the user the place came out very far away and they confirmed they mean a place there. Never on a first attempt.';
+
+/** For every argument that names a place by its words. */
+const PLACE_WORDS_HELP =
+  ' Whatever name the user said here IS a place — a town, a mall, a street, a business — even when you did not quite catch it: never a product, a model number or a brand item ("Canon CR-N300" was "קניון קריית אונו"). In a Hebrew conversation write it in Hebrew letters, as you heard it ("קריית אונו", never "Kiryat Ono" or "Crea Tono"); a name in English letters is sent back. If you cannot make it out, ask the user to say the place again instead of guessing.';
+
 const CONFIRMED_CLASH_HELP =
   'Set true ONLY when you already told the user another task or event is at that time and they explicitly said to put it there anyway. Never set it on a first attempt.';
 
@@ -967,8 +982,10 @@ export const ACTION_TOOLS = [
           near: {
             type: 'string',
             description:
-              "Where to search around, in the user's own words: a city, an address, a building or business (\"בניין וויקס הרצליה\"), or the title of a calendar event. Include the city when known. Omit only when the user means where they stand right now.",
+              "Where to search around, in the user's own words: a city, an address, a building or business (\"בניין וויקס הרצליה\"), or the title of a calendar event. Include the city when known. Omit only when the user means where they stand right now." +
+              PLACE_WORDS_HELP,
           },
+          confirmedFar: { type: 'boolean', description: CONFIRMED_FAR_HELP },
           category: {
             type: 'string',
             enum: [...NEARBY_CATEGORIES],
@@ -1006,8 +1023,10 @@ export const ACTION_TOOLS = [
           destination: {
             type: 'string',
             description:
-              'The place to travel to — a city, a venue, an address. For a calendar entry, its title or its address exactly as the agenda writes it, in the same language: do not translate it.',
+              'The place to travel to — a city, a venue, an address. For a calendar entry, its title or its address exactly as the agenda writes it, in the same language: do not translate it.' +
+              PLACE_WORDS_HELP,
           },
+          confirmedFar: { type: 'boolean', description: CONFIRMED_FAR_HELP },
         },
         required: ['destination'],
       },
@@ -1356,9 +1375,11 @@ const ARG_SCHEMAS = {
     travelMode: z.enum(['walk', 'drive']).optional(),
     radiusMeters: z.number().positive().max(50_000).optional(),
     openNow: z.boolean().optional(),
+    confirmedFar: z.boolean().optional(),
   }),
   check_travel: z.object({
     destination: z.string().min(1).max(200),
+    confirmedFar: z.boolean().optional(),
   }),
   find_free_time: z.object({
     fromDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
@@ -2748,6 +2769,7 @@ async function answerNearbySearch(
   let center: Point;
   let searchedNear: string | undefined;
   let approximateNear: string | undefined;
+  if (near && latinPlaceInHebrew(near, input)) return hebrewPlaceRefusal(near);
   if (near) {
     const resolved = await resolveSearchCenter(near, input);
     if (!resolved) {
@@ -2766,6 +2788,8 @@ async function answerNearbySearch(
           `(then call again with near: "${resolved.mismatch.town}").`,
       });
     }
+    const far = args.confirmedFar === true ? null : tooFarFromUser(resolved.point, input);
+    if (far !== null) return farPlaceRefusal(near, far);
     center = resolved.point;
     searchedNear = resolved.label;
     approximateNear = resolved.approximate;
@@ -2832,6 +2856,65 @@ async function answerNearbySearch(
       (openNow && !found.openNowChecked
         ? ' Opening hours could not be checked — say so honestly and do not claim any of them is open.'
         : ''),
+  });
+}
+
+/** The place text is the title, place or id of one of the user's calendar entries. */
+function namesCalendarEntry(text: string, input: VoiceTurnInput): boolean {
+  const wanted = normalizeTitle(text);
+  return input.snapshot.events.some((e) => {
+    if (e.id === text) return true;
+    const title = normalizeTitle(e.title);
+    const place = normalizeTitle(e.location ?? '');
+    return (
+      (title.length > 1 && (title === wanted || title.includes(wanted) || wanted.includes(title))) ||
+      (place.length > 1 && (place === wanted || place.includes(wanted) || wanted.includes(place)))
+    );
+  });
+}
+
+/**
+ * A place name in English letters in a Hebrew conversation.
+ *
+ * The user said "קניון קריית אונו"; she wrote "Canon CR-N300", then "Crea
+ * Tono", and the map found both somewhere — the second one in Japan. A name the
+ * user said in Hebrew goes to the map in Hebrew, which Google and the local
+ * place index both know; an English rendering is a guess at a guess. The one
+ * exception is a calendar entry the user wrote that way themselves.
+ */
+function latinPlaceInHebrew(text: string, input: VoiceTurnInput): boolean {
+  if (input.language !== 'he') return false;
+  if (!/[A-Za-z]/.test(text) || /[\u0590-\u05FF]/.test(text)) return false;
+  return !namesCalendarEntry(text, input);
+}
+
+function hebrewPlaceRefusal(name: string): string {
+  return JSON.stringify({
+    ok: false,
+    error: `"${name}" is in English letters, but the user is speaking Hebrew. Place names go to the map in Hebrew letters, as the user said them. Nothing was looked up.`,
+    instruction:
+      'Call again with the place in Hebrew letters, as you heard it (for example "קריית אונו" or "קניון קריית אונו"). ' +
+      'It is a place — a town, a mall, a street or a business — never a product or a model number. ' +
+      'If you are not sure what they said, ask them in one short sentence to say the place again.',
+  });
+}
+
+/** How far a place found by name is from the user, when that is suspiciously far. */
+function tooFarFromUser(point: Point, input: VoiceTurnInput): number | null {
+  if (!input.location) return null;
+  const km = distanceKm({ latitude: input.location.latitude, longitude: input.location.longitude }, point);
+  return km > FAR_PLACE_KM ? km : null;
+}
+
+/** The refusal for a place the map put a country or a continent away. */
+function farPlaceRefusal(name: string, km: number): string {
+  return JSON.stringify({
+    ok: false,
+    needsConfirmation: true,
+    error: `The map put "${name}" about ${Math.round(km).toLocaleString('en-US')} km from the user — almost certainly not the place they meant; the name was probably misheard.`,
+    instruction:
+      'Give no distance, time or places for it. Tell the user in one short sentence that you did not catch the name of the place, and ask them to say it again. ' +
+      'Only if they confirm they really mean a place that far away, call again with the same arguments plus confirmedFar: true.',
   });
 }
 
@@ -2968,6 +3051,7 @@ async function answerTravelCheck(
       return ahead(a.startsAt) - ahead(b.startsAt) || a.startsAt.localeCompare(b.startsAt);
     })[0];
   const place = named?.location?.trim() ?? destination;
+  if (!named && latinPlaceInHebrew(destination, input)) return hebrewPlaceRefusal(destination);
 
   const from = { latitude: input.location.latitude, longitude: input.location.longitude };
   // A calendar entry that already carries its coordinates is never geocoded
@@ -2984,6 +3068,13 @@ async function answerTravelCheck(
   }
   if (!to) {
     return JSON.stringify({ ok: false, error: `Could not find "${place}" on the map.` });
+  }
+  // A calendar entry's own saved coordinates are trusted; a name the map
+  // resolved half a world away is asked about first.
+  const savedPoint = named ? eventPoint(named) : null;
+  if (!savedPoint && args.confirmedFar !== true) {
+    const far = tooFarFromUser(to, input);
+    if (far !== null) return farPlaceRefusal(place, far);
   }
 
   const km = distanceKm(from, to);

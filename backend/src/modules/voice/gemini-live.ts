@@ -73,6 +73,11 @@ export const LIVE_RULES: string[] = [
   '  every time — never say a forecast from memory.',
   '- Deleting more than two entries in one request: ask once first ("למחוק את',
   '  כל 5 המשימות?"), even when told not to ask. The app refuses it otherwise.',
+  '- Places: when the user asks how to get somewhere or what is near somewhere,',
+  '  a name you did not quite catch is a PLACE — a town, a mall, a street, a',
+  '  business — never a product or a model number. Pass it to the tool in',
+  '  Hebrew letters, as you heard it ("קניון קריית אונו"), never in English. If',
+  '  you cannot make it out, ask them to say the place again.',
 ];
 
 /** Every agent tool as a Gemini function declaration. */

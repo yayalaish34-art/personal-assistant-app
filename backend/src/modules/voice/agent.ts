@@ -3288,11 +3288,19 @@ async function answerTravelCheck(
     distanceKm: Math.round(km),
     estimatedMinutes: minutes,
     withTraffic: live !== null && road,
+    // Asked where the number comes from, she guessed "services like Google
+    // Maps". It is Google Maps, or our own rough estimate: say which.
+    source:
+      live !== null
+        ? road
+          ? 'Google Maps, with live traffic (or its forecast for that hour)'
+          : 'Google Maps'
+        : 'rough estimate from the distance (Google Maps did not answer)',
     ...(planned ? { departAt: at(leaveMs!) } : {}),
     ...(arriveMs !== null ? { arriveBy: at(arriveMs) } : {}),
     ...(leaveBy !== null ? { leaveBy: at(leaveBy), alreadyLate } : {}),
     ...(approximate ? { approximateTo: approximate } : {}),
-    instruction,
+    instruction: `${instruction} If asked where this comes from, name the source exactly as given in "source".`,
   });
 }
 

@@ -21,6 +21,21 @@ export function getLocation(): DeviceLocation | null {
  * path uses `requireExistingPermission: true` so the OS dialog never
  * appears mid-splash — and both routes end up at the same tracker.
  */
+/**
+ * Asks for location once, on its own, so a caller can tell when the dialog is
+ * over — the position fix that follows can take much longer, and a screen
+ * waiting on the whole of `startLocationTracking` mistook leaving the app
+ * during it for a permission dialog.
+ */
+export async function requestLocationPermission(): Promise<boolean> {
+  try {
+    const asked = await Location.requestForegroundPermissionsAsync();
+    return asked.status === 'granted';
+  } catch {
+    return false;
+  }
+}
+
 export async function startLocationTracking(opts?: {
   /** Don't prompt; only start if permission is already granted. */
   requireExistingPermission?: boolean;

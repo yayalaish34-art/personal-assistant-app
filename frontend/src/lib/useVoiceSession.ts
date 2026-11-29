@@ -5,7 +5,7 @@ import * as Haptics from 'expo-haptics';
 import { uuid } from './api';
 import { LiveSession } from './geminiLive';
 import { t, locale, getVoiceLanguage } from './i18n';
-import { startLocationTracking, stopLocationTracking } from './location';
+import { requestLocationPermission, startLocationTracking, stopLocationTracking } from './location';
 import { isLikelyNoise } from './noiseFilter';
 import { requestMicrophone } from './permissions';
 import { linesFromSaved, linesToSave } from './savedLines';
@@ -244,6 +244,8 @@ export function useVoiceSession(options: {
   const backgroundedRef = useRef(false);
   /** `historyRef` holds a line still being spoken, not yet saved. */
   const unsavedRef = useRef(false);
+  /** Permission requests in flight: their dialogs are not the app leaving. */
+  const promptingRef = useRef(0);
   /** The lines last written to storage, so an unchanged thread is not written again. */
   const savedLinesRef = useRef<Line[]>([]);
 
@@ -513,10 +515,32 @@ export function useVoiceSession(options: {
     doneRef.current = false;
     liveLinesRef.current = new Map();
 
-    void startLocationTracking().catch(() => undefined);
+    // A permission dialog takes the app out of `active` (Android reports
+    // `background`, iOS `inactive`) without the user leaving. Counted here so
+    // the app-state listener below does not take it for leaving: it used to
+    // close the session, reopen it when the dialog went, ask again, and so
+    // round — the screen kept jumping.
+    // When the last request is answered, a user who really did leave in the
+    // meantime is caught up with: the listener stayed quiet while it waited.
+    const promptDone = () => {
+      promptingRef.current -= 1;
+      if (promptingRef.current === 0 && !cancelled && AppState.currentState === 'background') {
+        onAppState('background');
+      }
+    };
+    // Only the question counts as a dialog, not the position fix after it.
+    promptingRef.current += 1;
+    void requestLocationPermission()
+      .finally(promptDone)
+      .then((granted) => {
+        if (granted && !cancelled) {
+          void startLocationTracking({ requireExistingPermission: true }).catch(() => undefined);
+        }
+      });
 
     (async () => {
-      const mic = await requestMicrophone();
+      promptingRef.current += 1;
+      const mic = await requestMicrophone().finally(promptDone);
       if (cancelled) return;
       if (mic !== 'granted') {
         setPhase('unavailable');
@@ -621,7 +645,11 @@ export function useVoiceSession(options: {
     // iOS passes through `inactive` on the way out; Android goes straight to
     // `background`. Coming back opens a new session on the same thread, with
     // no greeting, the way `restart` does.
-    const appState = AppState.addEventListener('change', (next) => {
+    const appState = AppState.addEventListener('change', onAppState);
+
+    function onAppState(next: string) {
+      // A permission dialog on top of the app, not the user leaving it.
+      if (promptingRef.current > 0) return;
       if (next === 'active') {
         if (!backgroundedRef.current) return;
         backgroundedRef.current = false;
@@ -641,7 +669,7 @@ export function useVoiceSession(options: {
       sessionRef.current = null;
       void session?.close().catch(() => undefined);
       setPhase('stopped');
-    });
+    }
 
     return () => {
       cancelled = true;

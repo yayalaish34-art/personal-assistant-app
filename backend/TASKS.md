@@ -1134,13 +1134,12 @@ Follow-ups in the same branch:
 - 14 (cards): the thread's cards are saved and restored read-only (`savedLines.ts`).
 - 27/34: a booking that fits next to a located event says the drive and spare
   time (Google route only; no numbers from a straight-line estimate).
-- Ops: live-session counters per day/month with webhook alerts at
-  `GEMINI_LIVE_DAILY_SESSIONS_WARN` / `GEMINI_LIVE_MONTHLY_SESSIONS_WARN`, and at
-  once on a quota refusal (`OPS_ALERT_WEBHOOK_URL`). Set these on Railway.
+- Quota alerts for the team were built and dropped on purpose: running out of
+  usage is expected for now and not treated as a bug.
 
 Tests: new `delete-guard`, `noise-filter`, `overlap`, `past-time`,
 `recurring-goal`, `clash-travel`, `savings-goal`, `saved-lines`,
-`travel-legs`, `ops-alert`. 23 DB-free files, 317 passed.
+`travel-legs`. 22 DB-free files passed.
 The DB-dependent files were not run (no local Postgres). `npx tsc --noEmit`
 passes in backend and frontend.
 

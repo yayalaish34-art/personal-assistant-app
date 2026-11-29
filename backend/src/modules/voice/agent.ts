@@ -1063,6 +1063,12 @@ export const ACTION_TOOLS = [
             description:
               'When they must be there, ISO 8601 with the offset ("I need to be there at 10 tomorrow"). The answer then says when to leave. Use this OR departAt, not both.',
           },
+          mode: {
+            type: 'string',
+            enum: ['car', 'motorbike', 'transit', 'bicycle', 'walk'],
+            description:
+              'How they will go, only when they said it in this request: "ברכב" → car, "באופנוע"/"בקטנוע" → motorbike, "באוטובוס"/"ברכבת"/"בתחבורה ציבורית" → transit, "באופניים" → bicycle, "ברגל"/"בהליכה" → walk. Omit to use how they usually get around. To compare ways ("by car or by train?"), call once per way.',
+          },
           confirmedFar: { type: 'boolean', description: CONFIRMED_FAR_HELP },
         },
         required: ['destination'],
@@ -1425,6 +1431,7 @@ const ARG_SCHEMAS = {
     origin: z.string().min(1).max(200).optional(),
     departAt: z.string().max(40).optional(),
     arriveBy: z.string().max(40).optional(),
+    mode: z.enum(['car', 'motorbike', 'transit', 'bicycle', 'walk']).optional(),
     confirmedFar: z.boolean().optional(),
   }),
   find_free_time: z.object({
@@ -3176,10 +3183,40 @@ async function answerTravelCheck(
   const km = distanceKm(from, to);
   const floor = travelMinutes(km);
 
-  // ── How: the way they get around, from the questionnaire ──
+  // ── How: what they asked for in this request, else how they usually go ──
+  const ASKED: Record<string, RouteMode> = {
+    car: 'DRIVE',
+    motorbike: 'TWO_WHEELER',
+    transit: 'TRANSIT',
+    bicycle: 'BICYCLE',
+    walk: 'WALK',
+  };
   const commute = input.profile?.commute;
-  const mode: RouteMode = commute === 'transit' ? 'TRANSIT' : commute === 'walk' ? 'WALK' : 'DRIVE';
-  const modeWord = mode === 'TRANSIT' ? 'public transport' : mode === 'WALK' ? 'walking' : 'driving';
+  const mode: RouteMode =
+    (typeof args.mode === 'string' ? ASKED[args.mode] : undefined) ??
+    (commute === 'transit' ? 'TRANSIT' : commute === 'walk' ? 'WALK' : 'DRIVE');
+  const WORDS: Record<RouteMode, string> = {
+    DRIVE: 'driving',
+    TWO_WHEELER: 'motorbike',
+    TRANSIT: 'public transport',
+    BICYCLE: 'cycling',
+    WALK: 'walking',
+  };
+  const modeWord = WORDS[mode];
+  /** Cars and motorbikes are the ones with traffic in the answer. */
+  const road = mode === 'DRIVE' || mode === 'TWO_WHEELER';
+  // Without Google, a minimum by the way they go: a walk at a car's
+  // straight-line pace would be minutes for an hour's walk. Roads are about
+  // a quarter longer than the straight line.
+  const ROAD_KM = km * 1.25;
+  const modeFloor =
+    mode === 'WALK'
+      ? Math.round((ROAD_KM / 5) * 60)
+      : mode === 'BICYCLE'
+        ? Math.round((ROAD_KM / 15) * 60)
+        : mode === 'TRANSIT'
+          ? floor + 15
+          : floor;
 
   // ── When ──
   // A trip later than now is asked about at its own hour: Google forecasts
@@ -3195,21 +3232,21 @@ async function answerTravelCheck(
   const arriveMs = parse(args.arriveBy);
   let leaveMs: number | null = departMs !== null && departMs > nowMs + LATER_MS ? departMs : null;
   if (arriveMs !== null) {
-    const guess = arriveMs - (Math.round(floor * 1.3) + 10) * 60_000;
+    const guess = arriveMs - (Math.round(modeFloor * 1.3) + 10) * 60_000;
     leaveMs = guess > nowMs + LATER_MS ? guess : null;
   }
   const planned = leaveMs !== null;
 
   // Under ~1 km a drive is not worth paying for; a walk or a bus still is.
   const live =
-    km >= 1 || mode !== 'DRIVE'
+    km >= 1 || !road
       ? await drivingMinutes(from, to, {
           traffic: true,
           mode,
           ...(planned ? { departAt: new Date(leaveMs!) } : {}),
         })
       : null;
-  const minutes = live ?? floor;
+  const minutes = live ?? modeFloor;
 
   const at = (ms: number) => localWhen(new Date(ms).toISOString(), zone, nowMs);
   const leaveBy = arriveMs !== null && live !== null ? arriveMs - minutes * 60_000 : null;
@@ -3232,13 +3269,15 @@ async function answerTravelCheck(
   } else if (arriveMs !== null) {
     instruction = alreadyLate
       ? `With ${modeWord} it takes about ${minutes} minutes, so to arrive by ${at(arriveMs)} they would have had to leave at ${at(leaveBy!)} — that is already past. Say so plainly and give the realistic arrival if they leave now.`
-      : `With ${modeWord} it takes about ${minutes} minutes${mode === 'DRIVE' ? ' with the traffic expected then' : ''}. To arrive by ${at(arriveMs)}, they should leave by ${at(leaveBy!)}. Say both in one short sentence, e.g. "about 35 minutes with traffic, so leave by 9:25".`;
+      : `With ${modeWord} it takes about ${minutes} minutes${road ? ' with the traffic expected then' : ''}. To arrive by ${at(arriveMs)}, they should leave by ${at(leaveBy!)}. Say both in one short sentence, naming how they go, e.g. "${road ? 'about 35 minutes with traffic' : `about 35 minutes by ${modeWord}`}, so leave by 9:25".`;
   } else if (planned) {
-    instruction = `This is ${mode === 'DRIVE' ? "Google's traffic forecast" : `the ${modeWord} time`} for leaving ${at(leaveMs!)}. Say it naturally, e.g. "leaving tomorrow at 8 it should take about 35 minutes with traffic".`;
+    instruction = road
+      ? `This is Google's traffic forecast (${modeWord}) for leaving ${at(leaveMs!)}. Say it naturally, e.g. "leaving tomorrow at 8 it should take about 35 minutes with traffic".`
+      : `This is the ${modeWord} time for leaving ${at(leaveMs!)}. Say it naturally, naming how they go, e.g. "about 50 minutes by ${modeWord}".`;
   } else {
-    instruction = mode === 'DRIVE'
-      ? 'This is a real driving time with current traffic. Say it naturally, e.g. "about 40 minutes with traffic right now".'
-      : `This is a real ${modeWord} time for leaving now. Say it naturally.`;
+    instruction = road
+      ? `This is a real ${modeWord} time with current traffic. Say it naturally, e.g. "about 40 minutes with traffic right now".`
+      : `This is a real ${modeWord} time for leaving now. Say it naturally, naming how they go.`;
   }
 
   return JSON.stringify({
@@ -3248,7 +3287,7 @@ async function answerTravelCheck(
     mode: modeWord,
     distanceKm: Math.round(km),
     estimatedMinutes: minutes,
-    withTraffic: live !== null && mode === 'DRIVE',
+    withTraffic: live !== null && road,
     ...(planned ? { departAt: at(leaveMs!) } : {}),
     ...(arriveMs !== null ? { arriveBy: at(arriveMs) } : {}),
     ...(leaveBy !== null ? { leaveBy: at(leaveBy), alreadyLate } : {}),

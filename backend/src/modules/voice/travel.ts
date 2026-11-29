@@ -314,7 +314,7 @@ export async function drivingRoute(
 ): Promise<DrivingRoute | null> {
   if (!isGoogleEnabled()) return null;
   const mode = opts.mode ?? 'DRIVE';
-  const traffic = opts.traffic === true && mode === 'DRIVE';
+  const traffic = opts.traffic === true && (mode === 'DRIVE' || mode === 'TWO_WHEELER');
   const key = routeKey(from, to, traffic, mode, opts.departAt);
   const hit = routeCache.get(key);
   if (hit !== undefined) {

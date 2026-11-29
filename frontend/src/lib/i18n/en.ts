@@ -353,7 +353,26 @@ export const en = {
   'form.missingTitle': 'Missing title',
   'form.missingTitleBody': 'Please enter a title.',
   'form.missingDate': 'Missing date',
-  'form.missingDateBody': 'Enter a date as YYYY-MM-DD.',
+  'form.missingDateBody': 'Pick a date for it.',
+  'form.badDueTime': 'Check the dates',
+  'form.badDueTimeBody': 'The due time has to be after the start.',
+  // The picker sheets' headings, and the fields' placeholders.
+  'form.startDay': 'Start date',
+  'form.dueDay': 'Due date',
+  'form.eventDay': 'Date',
+  'form.startTime': 'Start time',
+  'form.dueTime': 'Due time',
+  'form.pickDate': 'Pick a date',
+  'form.pickTime': 'Time',
+  // Date and time picker
+  'picker.confirm': 'Confirm',
+  'picker.today': 'Today',
+  'picker.tomorrow': 'Tomorrow',
+  'picker.clear': 'Clear',
+  'picker.prevMonth': 'Previous month',
+  'picker.nextMonth': 'Next month',
+  'picker.hour': 'Hour',
+  'picker.minute': 'Minute',
   'form.saveFailed': 'Couldn’t save',
 
   // Assistant

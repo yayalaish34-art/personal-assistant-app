@@ -8,6 +8,8 @@ import {
   Alert,
   Animated,
   Easing,
+  Keyboard,
+  Dimensions,
   Platform,
 } from 'react-native';
 import {
@@ -21,17 +23,10 @@ import { useNavigation, useRoute, type RouteProp } from '@react-navigation/nativ
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import * as Haptics from 'expo-haptics';
 import { LinearGradient } from 'expo-linear-gradient';
-import {
-  X,
-  Check,
-  Calendar as CalendarIcon,
-  CalendarDays,
-  Clock,
-  ListTodo,
-  Trash2,
-} from 'lucide-react-native';
+import { X, Check, CalendarDays, ListTodo, Trash2 } from 'lucide-react-native';
 
 import { Screen, Button, Field, LitDisc } from '../components/ui';
+import { DateTimeField } from '../components/DateTimeField';
 import { api, uuid } from '../lib/api';
 import { storage } from '../lib/storage';
 import {
@@ -42,6 +37,7 @@ import {
   toUtcIso,
   nowIso,
   plusHour,
+  to12h,
 } from '../lib/tasks';
 import { findOverlap } from '../lib/overlap';
 import type { RootStackParamList } from '../navigation';
@@ -55,7 +51,7 @@ import {
   type Priority,
   themed,
 } from '../theme';
-import { t, alignStart } from '../lib/i18n';
+import { t, alignStart, isRTL, ltr } from '../lib/i18n';
 
 // The form behind the + and behind a tapped row: one screen for a task or an
 // event, new or being edited. On the dark like Home — glass discs for the
@@ -79,26 +75,11 @@ const at = (n: number) => n * STAGGER_MS;
 /** How far each piece rises. Short, for the same reason. */
 const RISE = 14;
 
-/**
- * A field with a quiet glyph at its start. Same ground and edge as `Field`, so
- * the dates and times read as the same kind of thing as the title above them.
- */
-function IconInput({
-  icon,
-  ...rest
-}: { icon: React.ReactNode } & React.ComponentProps<typeof TextInput>) {
-  return (
-    <View style={styles.iconInput}>
-      {icon}
-      <TextInput
-        placeholderTextColor={colors.textMuted}
-        selectionColor={NIGHT.blue[0]}
-        style={styles.iconInputText}
-        {...rest}
-      />
-    </View>
-  );
-}
+/** Room under the last field, for the button's glow. */
+const SCROLL_FOOT = spacing.xl + spacing.sm;
+
+/** Room left between the field being typed in and the top of the keyboard. */
+const KEYBOARD_GAP = spacing.lg;
 
 /**
  * "X is already at that time — save anyway?" as a yes/no the save can await.
@@ -170,6 +151,70 @@ export default function EntryFormScreen() {
   }, [canSave, reduce, ready]);
   const saveScale = Animated.add(1, Animated.multiply(breath, ready));
 
+  // ── Keeping the field being typed in above the keyboard, on Android ──
+  //
+  // iOS is handled by the scroll view itself (`automaticallyAdjustKeyboardInsets`,
+  // below). Android has no such thing, and since SDK 57 draws edge to edge the
+  // window is no longer shrunk for the keyboard either, so the keys simply sat
+  // over the lower fields. Here the form measures the keyboard itself: while it
+  // is up the form gets that much room under its last field, and the focused
+  // input is scrolled until it clears the keyboard's top. `useKeyboardLift`
+  // is iOS-only by design and is shared with sheets that need it that way, so
+  // this stays local to the form.
+  const scrollRef = useRef<ScrollView>(null);
+  const scrollY = useRef(0);
+  /** The keyboard's top edge in window coordinates, while it is up. */
+  const keyboardTop = useRef<number | null>(null);
+  const [keyboardRoom, setKeyboardRoom] = useState(0);
+
+  const revealFocused = () => {
+    const top = keyboardTop.current;
+    const input = TextInput.State.currentlyFocusedInput?.();
+    if (top == null || !input) return;
+    input.measureInWindow((_x, y, _w, h) => {
+      const below = y + h + KEYBOARD_GAP - top;
+      // Never so far that the top of a tall field (the description) goes off
+      // the top of the screen: its first line is where the caret usually is.
+      const roomAbove = y - spacing.xl * 2;
+      const by = Math.min(below, roomAbove);
+      if (below > 0 && by > 0) {
+        scrollRef.current?.scrollTo({ y: scrollY.current + by, animated: true });
+      }
+    });
+  };
+
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    const show = Keyboard.addListener('keyboardDidShow', (e) => {
+      const screenH = Dimensions.get('screen').height;
+      const top =
+        e.endCoordinates.screenY > 0
+          ? e.endCoordinates.screenY
+          : screenH - e.endCoordinates.height;
+      keyboardTop.current = top;
+      // Measured from the foot of the screen, so it errs a little large when
+      // the window *was* resized: some spare room under the button, never a
+      // field left behind the keys.
+      setKeyboardRoom(Math.max(screenH - top, 0));
+      // After the room has been laid out, or there is nothing to scroll into.
+      setTimeout(revealFocused, 60);
+    });
+    const hide = Keyboard.addListener('keyboardDidHide', () => {
+      keyboardTop.current = null;
+      setKeyboardRoom(0);
+    });
+    return () => {
+      show.remove();
+      hide.remove();
+    };
+    // revealFocused reads refs only.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  /** Moving from one field to another with the keys already up fires no show. */
+  const onFieldFocus = () => {
+    if (keyboardTop.current != null) setTimeout(revealFocused, 60);
+  };
+
   // Editing: pull the row in and fill the fields from it.
   useEffect(() => {
     if (!editingId) return;
@@ -225,6 +270,12 @@ export default function EntryFormScreen() {
   const save = async () => {
     if (!title.trim()) {
       Alert.alert(t('form.missingTitle'), t('form.missingTitleBody'));
+      return;
+    }
+    // A task due before it starts. The same check the warning under the due
+    // field shows, so the two never disagree.
+    if (dueNotAfterStart) {
+      Alert.alert(t('form.badDueTime'), t('form.badDueTimeBody'));
       return;
     }
     setSaving(true);
@@ -365,6 +416,25 @@ export default function EntryFormScreen() {
       new Date(toUtcIso(date.trim(), time.trim()))
     );
   })();
+
+  // A task's due moment at or before its start — shown under the due field
+  // while choosing, and refused by save(). Built the way save() builds both
+  // instants, a missing time counting as 09:00, with one exception: a start
+  // and a due on the same day and neither with a time is a task for that day,
+  // not a task due the moment it starts.
+  const dueNotAfterStart = (() => {
+    if (!isTask || !startDate.trim() || !date.trim()) return false;
+    if (!startTime.trim() && !time.trim() && startDate.trim() === date.trim()) return false;
+    return (
+      new Date(toUtcIso(date.trim(), time.trim() || '09:00')) <=
+      new Date(toUtcIso(startDate.trim(), startTime.trim() || '09:00'))
+    );
+  })();
+
+  // Rows are mirrored by hand — see the note on the scroll view's content.
+  const rtl = isRTL();
+  const row = { flexDirection: rtl ? 'row-reverse' : 'row' } as const;
+  const align = { textAlign: alignStart() } as const;
   // The same glyphs Home's counts use for the two kinds, on the same discs —
   // except a task's is the to-do mark rather than the tick, which beside the
   // save disc would read as a second way to save.
@@ -377,22 +447,40 @@ export default function EntryFormScreen() {
           they go down that room goes with them and the form settles back to
           the top. Without it, iOS scrolled the form up to follow the caret into
           space that wasn't there, and left it there — the top of the form gone
-          until it was dragged back down. A drag on the form takes the keys down. */}
+          until it was dragged back down. A drag on the form takes the keys down.
+          Android does the same by hand: `keyboardRoom` and `revealFocused`. */}
       <ScrollView
+        ref={scrollRef}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
         automaticallyAdjustKeyboardInsets
-        keyboardDismissMode="interactive"
+        keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+        onScroll={(e) => {
+          scrollY.current = e.nativeEvent.contentOffset.y;
+        }}
+        scrollEventThrottle={32}
         style={styles.scroll}
-        contentContainerStyle={styles.scrollContent}
+        // Pinned left-to-right, with every row and line mirrored by hand. Under
+        // a right-to-left layout `textAlign: 'right'` is taken to mean the
+        // line's *end* on a phone — the left — but the physical right on the
+        // web, so the same style put the Hebrew heading on opposite sides on
+        // the two. With the direction pinned, left and right mean left and
+        // right everywhere, and `row` / `align` below do the mirroring.
+        contentContainerStyle={[
+          styles.scrollContent,
+          { direction: 'ltr' },
+          keyboardRoom > 0 && { paddingBottom: SCROLL_FOOT + keyboardRoom },
+        ]}
       >
         {/* The form builds in reading order as the sheet comes up: the chrome,
             what this is, then each field, then the button. A task and an event
             have the same number of date groups, so the button lands on the same
             beat for both. */}
 
-        {/* ── Chrome: close at the start, delete and save at the end ── */}
-        <View style={styles.chromeRow}>
+        {/* ── Chrome: close at the start, delete and save at the end — so in
+            Hebrew the X is on the right over the heading, and save and delete
+            are on the left. ── */}
+        <View style={[styles.chromeRow, row]}>
           <Entrance delay={at(0)} from={RISE}>
             <Pressable
               onPress={close}
@@ -403,7 +491,7 @@ export default function EntryFormScreen() {
               <X color={colors.text} size={20} />
             </Pressable>
           </Entrance>
-          <Entrance delay={at(1)} from={RISE} style={styles.chromeEnd}>
+          <Entrance delay={at(1)} from={RISE} style={[styles.chromeEnd, row]}>
             {isEditing ? (
               <Pressable
                 onPress={remove}
@@ -445,118 +533,149 @@ export default function EntryFormScreen() {
           </Entrance>
         </View>
 
-        {/* ── What this is: the kind's disc, and the title, big ── */}
-        <Entrance delay={at(2)} from={RISE} style={styles.titleRow}>
+        {/* ── What this is: the kind's disc, and the title, big — at the
+            start of the line, the right in Hebrew, under the X. ── */}
+        <Entrance delay={at(2)} from={RISE} style={[styles.titleRow, row]}>
           <LitDisc colors={isTask ? NIGHT.discs.tasks : NIGHT.discs.meetings} size={40}>
             <KindGlyph color={NIGHT.glyph} size={19} strokeWidth={2.2} />
           </LitDisc>
-          <Text
-            style={[styles.screenTitle, { textAlign: alignStart() }]}
-            accessibilityRole="header"
-          >
+          <Text style={[styles.screenTitle, align]} accessibilityRole="header">
             {heading}
           </Text>
         </Entrance>
 
-        {/* ── Title ── */}
+        {/* ── Title ── The label is drawn here rather than by `Field`, which
+            has no say over its label's alignment. */}
         <Entrance delay={at(3)} from={RISE}>
+          <Text style={[styles.label, align]}>
+            {isTask ? t('form.taskTitle') : t('form.eventTitle')}
+          </Text>
           <Field
-            label={isTask ? t('form.taskTitle') : t('form.eventTitle')}
             value={title}
             onChangeText={setTitle}
+            onFocus={onFieldFocus}
             placeholder={isTask ? t('form.taskPlaceholder') : t('form.eventPlaceholder')}
+            style={align}
           />
         </Entrance>
 
         {/* ── Description ── */}
         <Entrance delay={at(4)} from={RISE}>
+          <Text style={[styles.label, align]}>{t('form.description')}</Text>
           <Field
-            label={t('form.description')}
             value={body}
             onChangeText={setBody}
+            onFocus={onFieldFocus}
             placeholder={t('form.descriptionPlaceholder')}
-            style={styles.multiline}
+            style={[styles.multiline, align]}
             multiline
             numberOfLines={4}
           />
         </Entrance>
 
-        {/* A task can carry a start date as well as a due date; an event's
-            start lives in the date/time fields below instead. */}
+        {/* Dates and times are picked from a sheet, never typed: the date at
+            the start of the row, its time after it. A task can carry a start
+            as well as a due date; an event's start lives in the next group. */}
         {isTask ? (
           <Entrance delay={at(5)} from={RISE}>
-            <Text style={styles.label}>{t('form.startDate')}</Text>
-            <View style={styles.rowGap}>
-              <View style={{ flex: 1.4 }}>
-                <IconInput
-                  icon={<CalendarIcon color={colors.textMuted} size={17} />}
+            <Text style={[styles.label, align]}>{t('form.startDate')}</Text>
+            <View style={[styles.rowGap, row]}>
+              <View style={styles.dateCol}>
+                <DateTimeField
+                  mode="date"
                   value={startDate}
-                  onChangeText={setStartDate}
-                  placeholder="2026-07-25"
-                  autoCapitalize="none"
-                  autoCorrect={false}
+                  onChange={setStartDate}
+                  label={t('form.startDay')}
+                  placeholder={t('form.pickDate')}
+                  fallback={date || undefined}
+                  clearable
                 />
               </View>
-              <View style={{ flex: 1 }}>
-                <IconInput
-                  icon={<Clock color={colors.textMuted} size={17} />}
+              <View style={styles.timeCol}>
+                <DateTimeField
+                  mode="time"
                   value={startTime}
-                  onChangeText={setStartTime}
-                  placeholder="09:00"
-                  autoCapitalize="none"
-                  autoCorrect={false}
+                  onChange={setStartTime}
+                  label={t('form.startTime')}
+                  placeholder={t('form.pickTime')}
+                  fallback="09:00"
+                  clearable
                 />
               </View>
             </View>
           </Entrance>
         ) : null}
 
-        {/* ── Due Date & time — dueAt for tasks, startsAt for events ── */}
+        {/* ── Due date & time for a task (dueAt), date & start for an event (startsAt) ── */}
         <Entrance delay={at(isTask ? 6 : 5)} from={RISE}>
-          <Text style={styles.label}>{t('form.dueDate')}</Text>
-          <View style={styles.rowGap}>
-            <View style={{ flex: 1.4 }}>
-              <IconInput
-                icon={<CalendarIcon color={colors.textMuted} size={17} />}
-                value={date}
-                onChangeText={setDate}
-                placeholder="2026-07-25"
-                autoCapitalize="none"
-                autoCorrect={false}
-              />
+          <Text style={[styles.label, align]}>
+            {isTask ? t('form.dueDate') : t('form.eventWhen')}
+          </Text>
+          <View style={styles.fieldGap}>
+            <View style={[styles.rowGapInner, row]}>
+              <View style={styles.dateCol}>
+                <DateTimeField
+                  mode="date"
+                  value={date}
+                  onChange={setDate}
+                  label={isTask ? t('form.dueDay') : t('form.eventDay')}
+                  placeholder={t('form.pickDate')}
+                  // A due date opens on the start's month; an undated task can
+                  // lose its date, an event can't.
+                  fallback={isTask ? startDate || undefined : undefined}
+                  clearable={isTask}
+                  invalid={isTask && dueNotAfterStart}
+                />
+              </View>
+              <View style={styles.timeCol}>
+                <DateTimeField
+                  mode="time"
+                  value={time}
+                  onChange={setTime}
+                  label={isTask ? t('form.dueTime') : t('form.startTime')}
+                  placeholder={t('form.pickTime')}
+                  fallback={
+                    isTask && startTime && (!date || date === startDate)
+                      ? plusHour(startTime)
+                      : '09:00'
+                  }
+                  clearable={isTask}
+                  invalid={isTask && dueNotAfterStart}
+                />
+              </View>
             </View>
-            <View style={{ flex: 1 }}>
-              <IconInput
-                icon={<Clock color={colors.textMuted} size={17} />}
-                value={time}
-                onChangeText={setTime}
-                placeholder="10:00"
-                autoCapitalize="none"
-                autoCorrect={false}
-              />
-            </View>
+            {isTask && dueNotAfterStart ? (
+              <Text style={[styles.fieldError, align]} accessibilityLiveRegion="polite">
+                {t('form.badDueTimeBody')}
+              </Text>
+            ) : null}
           </View>
         </Entrance>
 
         {/* An event has an end as well as a start; a task only has a due
-            moment, so this belongs to events alone. */}
+            moment, so this belongs to events alone. Left blank, it runs an hour. */}
         {!isTask ? (
           <Entrance delay={at(6)} from={RISE}>
-            <Text style={styles.label}>{t('form.endTime')}</Text>
+            <Text style={[styles.label, align]}>{t('form.endTime')}</Text>
             <View style={styles.fieldGap}>
-              <IconInput
-                icon={<Clock color={colors.textMuted} size={17} />}
-                value={endTime}
-                onChangeText={setEndTime}
-                placeholder="11:00"
-                autoCapitalize="none"
-                autoCorrect={false}
-              />
+              <View style={[styles.rowGapInner, row]}>
+                <View style={styles.timeCol}>
+                  <DateTimeField
+                    mode="time"
+                    value={endTime}
+                    onChange={setEndTime}
+                    label={t('form.endTime')}
+                    placeholder={ltr(to12h(plusHour(time || '09:00')))}
+                    fallback={plusHour(time || '09:00')}
+                    clearable
+                    invalid={endBeforeStart}
+                  />
+                </View>
+                {/* Holds the end time to the width of the start time above it. */}
+                <View style={styles.dateCol} />
+              </View>
               {endBeforeStart ? (
-                <Text
-                  style={[styles.fieldError, { textAlign: alignStart() }]}
-                  accessibilityLiveRegion="polite"
-                >
+                <Text style={[styles.fieldError, align]} accessibilityLiveRegion="polite">
                   {t('form.badEndTimeBody')}
                 </Text>
               ) : null}
@@ -566,8 +685,8 @@ export default function EntryFormScreen() {
 
         {/* ── Priority ── */}
         <Entrance delay={at(7)} from={RISE}>
-          <Text style={styles.label}>{t('form.priority')}</Text>
-          <View style={styles.rowGap}>
+          <Text style={[styles.label, align]}>{t('form.priority')}</Text>
+          <View style={[styles.rowGap, row]}>
             {(Object.keys(PRIORITY_COLORS) as Priority[]).map((p) => {
               const pc = PRIORITY_COLORS[p];
               const active = priority === p;
@@ -580,6 +699,7 @@ export default function EntryFormScreen() {
                   }}
                   style={({ pressed }) => [
                     styles.priorityChip,
+                    row,
                     active && styles.priorityChipOn,
                     pressed && styles.pressedDim,
                   ]}
@@ -641,7 +761,7 @@ const styles = themed(() =>
     scrollContent: {
       paddingHorizontal: SCREEN_PAD,
       paddingTop: spacing.sm,
-      paddingBottom: spacing.xl + spacing.sm,
+      paddingBottom: SCROLL_FOOT,
     },
 
     // ── Chrome ──
@@ -710,25 +830,11 @@ const styles = themed(() =>
       color: colors.danger,
       marginTop: 6,
     },
-    /** `Field`'s input, with room for a glyph. */
-    iconInput: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 10,
-      backgroundColor: colors.surfaceAlt,
-      borderWidth: StyleSheet.hairlineWidth,
-      borderColor: colors.border,
-      borderRadius: radius.md,
-      paddingHorizontal: 14,
-    },
-    iconInputText: {
-      flex: 1,
-      minWidth: 0,
-      paddingVertical: 16,
-      fontSize: 15,
-      ...font(400),
-      color: colors.text,
-    },
+    /** A date and its time side by side: the date has the longer words. */
+    dateCol: { flex: 1.5 },
+    timeCol: { flex: 1 },
+    /** `rowGap` without its margin, for a row with a warning under it. */
+    rowGapInner: { flexDirection: 'row', gap: 10 },
 
     // ── Priority ──
     /**

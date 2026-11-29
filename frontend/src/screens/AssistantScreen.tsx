@@ -361,6 +361,7 @@ export default function AssistantScreen() {
     state, lines, level, error, undoable,
     toggle, send, chooseTime, chooseCard, checkItem, settleDebt, undoLast, startOver, restart, end,
     toggleDeletePick, deletePicked, undoDeleted,
+    approveChanges, cancelChanges, toggleApprovalItem,
     setTyping,
   } =
     useVoiceSession({ userName: name || undefined });
@@ -606,7 +607,7 @@ export default function AssistantScreen() {
     const showOffer = offer && offer.options.length > 0;
     const showCards = line.cards && line.cards.items.length > 0;
     const showBreakdown = line.breakdown && line.breakdown.length > 0;
-    const hasVisual = showOffer || showCards || line.checklist || line.deletePicker || line.confirmation || line.budget || line.timeline || line.debtSummary || line.weather || line.summary || showBreakdown;
+    const hasVisual = showOffer || showCards || line.checklist || line.deletePicker || line.approval || line.confirmation || line.budget || line.timeline || line.debtSummary || line.weather || line.summary || showBreakdown;
 
     if (line.role === 'user') {
       return (
@@ -759,6 +760,95 @@ export default function AssistantScreen() {
                   </Pressable>
                 </Entrance>
               ))}
+            </View>
+          ) : null}
+
+          {line.approval ? (
+            <View style={[styles.offerStack, line.text ? styles.offerStackSpaced : null]}>
+              <Text style={[styles.cardTitle, start]}>
+                {line.approval.status === 'approved'
+                  ? t('pending.titleDone')
+                  : line.approval.status === 'cancelled'
+                    ? t('pending.titleCancelled')
+                    : line.restored
+                      ? t('pending.titleExpired')
+                      : t('pending.title')}
+              </Text>
+              {line.approval.items.map((item, i) => {
+                const approval = line.approval!;
+                const waiting = approval.status === 'waiting' && !line.restored;
+                const ticked = approval.selected.includes(item.key);
+                const destructive = /^(delete|remove)_/.test(item.action.tool);
+                return (
+                  <Entrance key={item.key} delay={100 + i * 40} from={12}>
+                    <Pressable
+                      onPress={() => toggleApprovalItem(line.id, item.key)}
+                      disabled={!waiting}
+                      style={({ pressed }) => [
+                        styles.checkRow,
+                        !waiting && !ticked && styles.approvalRowOff,
+                        pressed && styles.offerRowPressed,
+                      ]}
+                      accessibilityRole="checkbox"
+                      accessibilityState={{ checked: ticked, disabled: !waiting }}
+                      accessibilityLabel={`${item.verb}: ${item.title}${item.detail ? `, ${item.detail}` : ''}`}
+                    >
+                      <View
+                        style={[
+                          styles.checkBox,
+                          ticked && (destructive ? styles.deleteBoxOn : styles.checkBoxDone),
+                        ]}
+                      >
+                        {ticked ? <Check color={VOICE.ink} size={14} strokeWidth={2.5} /> : null}
+                      </View>
+                      <View style={styles.checkContent}>
+                        <Text
+                          style={[styles.approvalVerb, start, destructive && styles.approvalVerbDanger]}
+                          numberOfLines={1}
+                        >
+                          {item.verb}
+                        </Text>
+                        <Text style={[styles.cardLabel, start]} numberOfLines={2}>
+                          {item.title}
+                        </Text>
+                        {item.detail ? (
+                          <Text style={[styles.cardDetail, start]} numberOfLines={1}>
+                            {item.detail}
+                          </Text>
+                        ) : null}
+                      </View>
+                    </Pressable>
+                  </Entrance>
+                );
+              })}
+              {line.approval.status === 'waiting' && !line.restored ? (
+                <View style={[styles.approvalButtons, { flexDirection: isRTL() ? 'row-reverse' : 'row' }]}>
+                  <Pressable
+                    onPress={() => approveChanges(line.id)}
+                    disabled={line.approval.selected.length === 0}
+                    style={({ pressed }) => [
+                      styles.approveButton,
+                      line.approval!.selected.length === 0 && styles.deleteButtonOff,
+                      pressed && styles.offerRowPressed,
+                    ]}
+                    accessibilityRole="button"
+                    accessibilityLabel={t('pending.approve', { count: line.approval.selected.length })}
+                  >
+                    <Check color="#FFFFFF" size={16} strokeWidth={2.5} />
+                    <Text style={styles.deleteButtonText}>
+                      {t('pending.approve', { count: line.approval.selected.length })}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => cancelChanges(line.id)}
+                    style={({ pressed }) => [styles.cancelButton, pressed && styles.offerRowPressed]}
+                    accessibilityRole="button"
+                    accessibilityLabel={t('pending.cancel')}
+                  >
+                    <Text style={styles.cancelButtonText}>{t('pending.cancel')}</Text>
+                  </Pressable>
+                </View>
+              ) : null}
             </View>
           ) : null}
 
@@ -1524,6 +1614,32 @@ const styles = themed(() =>
     },
     deleteButtonOff: { opacity: 0.45 },
     deletedRow: { alignItems: 'center', gap: 10, marginTop: 4 },
+
+    // ── Approval card ──
+    approvalVerb: { ...font(600), fontSize: 12, color: VOICE.meta },
+    approvalVerbDanger: { color: colors.danger },
+    /** Left out of what was approved: still there, faded. */
+    approvalRowOff: { opacity: 0.45 },
+    approvalButtons: { gap: 8, marginTop: 4 },
+    approveButton: {
+      flex: 1,
+      borderRadius: 16,
+      minHeight: 48,
+      backgroundColor: VOICE.accent,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 8,
+    },
+    cancelButton: {
+      flex: 1,
+      borderRadius: 16,
+      minHeight: 48,
+      backgroundColor: VOICE.chrome,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    cancelButtonText: { ...font(600), fontSize: 15, color: VOICE.ink },
     /** Small, under the list: there if wanted, not in the way. */
     undoSmall: {
       flexDirection: 'row',

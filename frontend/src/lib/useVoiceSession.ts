@@ -9,6 +9,7 @@ import { requestLocationPermission, startLocationTracking, stopLocationTracking 
 import { isLikelyNoise } from './noiseFilter';
 import { requestMicrophone } from './permissions';
 import { linesFromSaved, linesToSave } from './savedLines';
+import { describeChange, heldResult, WRITE_TOOLS, type PendingItem } from './pendingChanges';
 import {
   agentAgenda,
   applyActions,
@@ -116,6 +117,8 @@ export type Line = {
   /** Interactive checklist (tasks / shopping). */
   checklist?: ChecklistData;
   deletePicker?: DeletePickerData;
+  /** Changes she prepared, waiting for the user's approval. */
+  approval?: ApprovalData;
   /** Confirmation of a just-completed action. */
   confirmation?: ConfirmationData;
   /** Budget progress bars. */
@@ -149,6 +152,18 @@ export type Line = {
   restored?: boolean;
 };
 
+/**
+ * Every change she makes waits here for the user: ticked by default, with
+ * Approve and Cancel under it. Nothing is written before Approve, or before a
+ * spoken yes that the app itself heard.
+ */
+export interface ApprovalData {
+  items: PendingItem[];
+  /** Keys of the rows still ticked. */
+  selected: string[];
+  status: 'waiting' | 'approved' | 'cancelled';
+}
+
 /** How long after the last tap on the screen the mic listens again. */
 const SCREEN_BUSY_MS = 4_000;
 
@@ -180,6 +195,10 @@ export interface VoiceSession {
   deletePicked: (lineId: string) => void;
   /** Puts back what a delete list deleted, from the card itself. */
   undoDeleted: (lineId: string) => void;
+  /** Approve, cancel, or tick a row of the card of changes waiting for a yes. */
+  approveChanges: (lineId: string) => void;
+  cancelChanges: (lineId: string) => void;
+  toggleApprovalItem: (lineId: string, key: string) => void;
   /** Stops her speaking: any touch on the screen means the user is busy with it. */
   hush: () => void;
   /** Settle a debt from a debt card. */
@@ -264,6 +283,14 @@ export function useVoiceSession(options: {
   const promptingRef = useRef(0);
   /** `hush`, for the handlers above where it is declared. */
   const hushRef = useRef<() => void>(() => undefined);
+  /** Puts changes on the approval card; set further down, used by `runTool`. */
+  const holdRef = useRef<(writes: VoiceAction[]) => void>(() => undefined);
+  /** A spoken yes or no to the waiting card; set further down. */
+  const confirmByVoiceRef = useRef<(approve: boolean) => Promise<string>>(async () =>
+    JSON.stringify({ ok: false, error: 'Nothing is waiting for approval.' }),
+  );
+  /** The approval card of the request being answered, while it waits. */
+  const approvalRef = useRef<{ lineId: string; turn: string } | null>(null);
   /**
    * The user is working the screen — ticking, tapping a button. She may
    * finish what she was saying, but the mic stops listening, so the room
@@ -495,9 +522,18 @@ export function useVoiceSession(options: {
     async (name: string, params: unknown): Promise<string> => {
       if (stateRef.current !== 'speaking') setPhase('thinking');
       const args = params && typeof params === 'object' ? (params as Record<string, unknown>) : {};
+      // Her answer to the approval card, from a spoken yes or no. The session
+      // has already checked the yes was the user's own words.
+      if (name === 'confirm_changes') return confirmByVoiceRef.current(args.approve === true);
       const { result, actions } = await runAgentTool(name, args, userNameRef.current);
-      if (!doneRef.current) await present(actions);
-      return result;
+      if (doneRef.current) return result;
+      // Cards and lookups show at once; anything that would change the
+      // user's data waits on the approval card instead of being written.
+      const writes = actions.filter((a) => WRITE_TOOLS.has(a.tool));
+      await present(actions.filter((a) => !WRITE_TOOLS.has(a.tool)));
+      if (writes.length === 0) return result;
+      holdRef.current(writes);
+      return heldResult(result);
     },
     [present, setPhase],
   );
@@ -1004,6 +1040,150 @@ export function useVoiceSession(options: {
     [refreshAgenda, setPicker],
   );
 
+  // ── Approval: nothing she decides is written until the user says so ──────
+
+  const setApproval = useCallback(
+    (lineId: string, next: (a: ApprovalData) => ApprovalData) =>
+      setLines((prev) =>
+        prev.map((l) => (l.id === lineId && l.approval ? { ...l, approval: next(l.approval) } : l)),
+      ),
+    [],
+  );
+
+  /** Changes from one request gather on one card, ticked, waiting. */
+  holdRef.current = (writes: VoiceAction[]) => {
+    const tag = locale();
+    const items = writes
+      .map((a) => describeChange(a, uuid(), t, tag))
+      .filter((i): i is PendingItem => i !== null);
+    if (items.length === 0) return;
+    const turn = breakdownRef.current.turn;
+    const open = approvalRef.current;
+    const openLine = open ? linesRef.current.find((l) => l.id === open.lineId) : undefined;
+    if (open && open.turn === turn && openLine?.approval?.status === 'waiting') {
+      setApproval(open.lineId, (a) => ({
+        ...a,
+        items: [...a.items, ...items],
+        selected: [...a.selected, ...items.map((i) => i.key)],
+      }));
+      return;
+    }
+    const lineId = uuid();
+    approvalRef.current = { lineId, turn };
+    setLines((prev) => [
+      ...prev,
+      {
+        id: lineId,
+        role: 'assistant',
+        text: '',
+        at: Date.now(),
+        approval: { items, selected: items.map((i) => i.key), status: 'waiting' },
+      },
+    ]);
+  };
+
+  /** Writes the ticked rows. Returns what was saved and what was left out. */
+  const approveLine = useCallback(
+    async (lineId: string): Promise<{ saved: string[]; skipped: string[] } | null> => {
+      const line = linesRef.current.find((l) => l.id === lineId);
+      const approval = line?.approval;
+      if (!approval || approval.status !== 'waiting' || line.restored) return null;
+      const chosen = approval.items.filter((i) => approval.selected.includes(i.key));
+      const skipped = approval.items.filter((i) => !approval.selected.includes(i.key));
+      setApproval(lineId, (a) => ({ ...a, status: chosen.length > 0 ? 'approved' : 'cancelled' }));
+      if (approvalRef.current?.lineId === lineId) approvalRef.current = null;
+      if (chosen.length > 0) {
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        const applied = await applyActions(chosen.map((i) => i.action));
+        if (!doneRef.current) tally(applied);
+        onChangedRef.current?.();
+        refreshAgenda();
+      }
+      const label = (i: PendingItem) => `${i.verb}: ${i.title}${i.detail ? ` (${i.detail})` : ''}`;
+      return { saved: chosen.map(label), skipped: skipped.map(label) };
+    },
+    [refreshAgenda, setApproval, tally],
+  );
+
+  const cancelLine = useCallback(
+    (lineId: string) => {
+      const line = linesRef.current.find((l) => l.id === lineId);
+      if (!line?.approval || line.approval.status !== 'waiting' || line.restored) return false;
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      setApproval(lineId, (a) => ({ ...a, status: 'cancelled' }));
+      if (approvalRef.current?.lineId === lineId) approvalRef.current = null;
+      return true;
+    },
+    [setApproval],
+  );
+
+  /** The Approve button. */
+  const approveChanges = useCallback(
+    (lineId: string) => {
+      screenBusyRef.current();
+      void approveLine(lineId).then((done) => {
+        if (!done) return;
+        sessionRef.current?.sendContext(
+          done.saved.length > 0
+            ? `[APP] The user approved on screen. Saved: ${done.saved.join('; ')}.` +
+                (done.skipped.length > 0 ? ` Left out (unticked): ${done.skipped.join('; ')}.` : '') +
+                ' Confirm in a few words.'
+            : '[APP] The user unticked everything; nothing was saved. Ask briefly what to change.',
+        );
+      });
+    },
+    [approveLine],
+  );
+
+  /** The Cancel button. */
+  const cancelChanges = useCallback(
+    (lineId: string) => {
+      screenBusyRef.current();
+      if (cancelLine(lineId)) {
+        sessionRef.current?.sendContext(
+          '[APP] The user cancelled on screen; nothing was saved. Ask briefly what to change.',
+        );
+      }
+    },
+    [cancelLine],
+  );
+
+  /** Ticks or unticks one row of the approval card. */
+  const toggleApprovalItem = useCallback(
+    (lineId: string, key: string) => {
+      screenBusyRef.current();
+      const line = linesRef.current.find((l) => l.id === lineId);
+      if (!line?.approval || line.approval.status !== 'waiting' || line.restored) return;
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      setApproval(lineId, (a) => ({
+        ...a,
+        selected: a.selected.includes(key) ? a.selected.filter((k) => k !== key) : [...a.selected, key],
+      }));
+    },
+    [setApproval],
+  );
+
+  confirmByVoiceRef.current = async (approve: boolean) => {
+    // The newest card still waiting, whichever request it came from.
+    const waiting = [...linesRef.current].reverse().find((l) => l.approval?.status === 'waiting' && !l.restored);
+    if (!waiting) return JSON.stringify({ ok: false, error: 'Nothing is waiting for approval.' });
+    if (!approve) {
+      cancelLine(waiting.id);
+      return JSON.stringify({
+        ok: true,
+        cancelled: true,
+        instruction: 'Nothing was saved. Ask briefly what to change.',
+      });
+    }
+    const done = await approveLine(waiting.id);
+    return JSON.stringify({
+      ok: true,
+      saved: done?.saved ?? [],
+      ...(done && done.skipped.length > 0 ? { leftOut: done.skipped } : {}),
+      instruction: 'Now it is saved. Confirm in a few words what was saved.',
+    });
+  };
+
   /** Puts back what this card deleted, and the card back to before. */
   const undoDeleted = useCallback(
     (lineId: string) => {
@@ -1078,6 +1258,9 @@ export function useVoiceSession(options: {
     toggleDeletePick,
     deletePicked,
     undoDeleted,
+    approveChanges,
+    cancelChanges,
+    toggleApprovalItem,
     hush,
     settleDebt,
     undoLast,

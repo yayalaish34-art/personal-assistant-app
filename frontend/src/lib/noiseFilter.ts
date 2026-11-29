@@ -30,6 +30,7 @@ const READ_ONLY_TOOLS = new Set([
 ]);
 
 /** Whether a tool may run when what the user "said" looks like noise. */
+/** @see mayRunOnNoise — a spoken approval is a change, so noise never approves. */
 export function mayRunOnNoise(tool: string): boolean {
   return tool.startsWith('present_') || READ_ONLY_TOOLS.has(tool);
 }

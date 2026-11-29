@@ -360,7 +360,7 @@ export default function AssistantScreen() {
   const {
     state, lines, level, error, undoable,
     toggle, send, chooseTime, chooseCard, checkItem, settleDebt, undoLast, startOver, restart, end,
-    toggleDeletePick, deletePicked, hush,
+    toggleDeletePick, deletePicked, undoDeleted,
     setTyping,
   } =
     useVoiceSession({ userName: name || undefined });
@@ -374,7 +374,7 @@ export default function AssistantScreen() {
    * Android resizes the window on its own and only the focus is needed.
    */
   const [focused, setFocused] = useState(false);
-  const typing = Platform.OS === 'ios' ? keyboardLift > 0 : focused;
+  const typing = keyboardLift > 0 || focused;
   // The mic stops sending while the text box is in use or holds a draft. A
   // phone held to type hears the room, and that was taken for the user
   // talking — a second request arriving while the first was being typed.
@@ -807,9 +807,22 @@ export default function AssistantScreen() {
                 );
               })}
               {line.deletePicker.deleted ? (
-                <Text style={[styles.cardDetail, start]}>
-                  {t('voice.deletedCount', { count: line.deletePicker.deleted.length })}
-                </Text>
+                <View style={[styles.deletedRow, { flexDirection: isRTL() ? 'row-reverse' : 'row' }]}>
+                  <Text style={[styles.cardDetail, start, { flex: 1 }]}>
+                    {t('voice.deletedCount', { count: line.deletePicker.deleted.length })}
+                  </Text>
+                  {line.restored ? null : (
+                    <Pressable
+                      onPress={() => undoDeleted(line.id)}
+                      style={({ pressed }) => [styles.undoSmall, pressed && styles.offerRowPressed]}
+                      accessibilityRole="button"
+                      accessibilityLabel={t('voice.undoDelete')}
+                    >
+                      <Undo2 color={VOICE.ink} size={14} strokeWidth={2.2} />
+                      <Text style={styles.undoSmallText}>{t('voice.undoDelete')}</Text>
+                    </Pressable>
+                  )}
+                </View>
               ) : line.restored ? null : (
                 <Pressable
                   onPress={() => deletePicked(line.id)}
@@ -1123,9 +1136,6 @@ export default function AssistantScreen() {
 
       <ScrollView
         ref={scrollRef}
-        // Any touch on the thread — a tick, a card, a scroll — means the user
-        // is busy with the screen, and her talking over it only gets in the way.
-        onTouchStart={hush}
         style={styles.transcript}
         contentContainerStyle={styles.transcriptContent}
         showsVerticalScrollIndicator={false}
@@ -1260,11 +1270,9 @@ export default function AssistantScreen() {
             // Sending keeps the keyboard up, as a chat does: the next line can
             // follow straight on. Dragging the thread is the way out.
             submitBehavior="submit"
-            onFocus={() => {
-              // Going to type: she stops talking at once.
-              hush();
-              setFocused(true);
-            }}
+            // Going to type: the mic stops listening (see `composing`), but she
+            // may finish her sentence.
+            onFocus={() => setFocused(true)}
             onBlur={() => setFocused(false)}
             editable={state !== 'unavailable' || error === 'microphone'}
           />
@@ -1515,6 +1523,18 @@ const styles = themed(() =>
       gap: 8,
     },
     deleteButtonOff: { opacity: 0.45 },
+    deletedRow: { alignItems: 'center', gap: 10, marginTop: 4 },
+    /** Small, under the list: there if wanted, not in the way. */
+    undoSmall: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+      paddingHorizontal: 12,
+      minHeight: 36,
+      borderRadius: 12,
+      backgroundColor: VOICE.chrome,
+    },
+    undoSmallText: { ...font(600), fontSize: 13, color: VOICE.ink },
     deleteButtonText: { ...font(700), fontSize: 15, color: '#FFFFFF' },
 
     // ── Confirmation card ──

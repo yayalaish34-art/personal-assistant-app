@@ -13,7 +13,8 @@ import { Dimensions, Keyboard, LayoutAnimation, Platform } from 'react-native';
  * position, so it falls short by exactly that gap and the field stays under
  * the keys. It also overwrites the view's bottom padding.
  *
- * Android resizes the window itself (soft-input mode), so nothing is done there.
+ * Android drawn edge to edge no longer resizes the window, so there the lift
+ * is the keyboard's height less whatever the window shrank by.
  *
  * `enabled` is for a screen that only needs it while one of its sheets is
  * open: off, it listens to nothing and stays at 0, so the keys coming up for
@@ -25,7 +26,34 @@ export function useKeyboardLift(onShow?: () => void, enabled = true): number {
   onShowRef.current = onShow;
 
   useEffect(() => {
-    if (Platform.OS !== 'ios' || !enabled) {
+    if (!enabled) {
+      setLift(0);
+      return;
+    }
+    if (Platform.OS === 'android') {
+      // Android used to shrink the window for the keyboard on its own. Drawn
+      // edge to edge (SDK 57), it no longer does, and the keys sat over the
+      // text box. Whatever the window did shrink by is taken off, so a build
+      // where resizing still works is not lifted twice.
+      let before = Dimensions.get('window').height;
+      const show = Keyboard.addListener('keyboardDidShow', (e) => {
+        const shrunk = Math.max(before - Dimensions.get('window').height, 0);
+        const next = Math.max(e.endCoordinates.height - shrunk, 0);
+        LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+        setLift(next);
+        onShowRef.current?.();
+      });
+      const hide = Keyboard.addListener('keyboardDidHide', () => {
+        LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+        setLift(0);
+        before = Dimensions.get('window').height;
+      });
+      return () => {
+        show.remove();
+        hide.remove();
+      };
+    }
+    if (Platform.OS !== 'ios') {
       setLift(0);
       return;
     }

@@ -594,6 +594,10 @@ export const ACTION_TOOLS = [
             description: 'Optional: the agenda ids to offer, when they narrowed it down. Omit to list them all.',
             maxItems: 30,
           },
+          all: {
+            type: 'boolean',
+            description: 'Only when they explicitly asked to see everything, after being asked to narrow a long list.',
+          },
           title: { type: 'string', description: 'Optional heading, in their language.' },
         },
         required: ['kind'],
@@ -1302,6 +1306,7 @@ const ARG_SCHEMAS = {
   present_delete_picker: z.object({
     kind: z.enum(['tasks', 'events', 'shopping', 'money']),
     ids: z.array(z.string().min(1)).max(30).optional(),
+    all: z.boolean().optional(),
     title: z.string().max(200).optional(),
   }),
   present_confirmation: z.object({
@@ -3134,6 +3139,9 @@ function addressInTown(address: string, town: string): boolean {
  * screen are the rows themselves, and an id she made up is simply not there.
  * The user ticks and taps Delete, and the app deletes exactly that.
  */
+/** More entries than this, with nothing narrowed, and she asks one question first. */
+const MANY_TO_PICK = 12;
+
 function answerDeletePicker(
   args: Record<string, unknown>,
   input: VoiceTurnInput,
@@ -3183,6 +3191,23 @@ function answerDeletePicker(
     if (narrowed.length > 0) rows = narrowed;
   }
   rows.sort((a, b) => a.sort.localeCompare(b.sort));
+
+  // A thousand tasks dumped on screen is no help. With many to choose from
+  // and nothing narrowed yet, she asks one short question first — this
+  // week? a date? a subject? — and calls again with the ids that fit. Asked
+  // for everything, everything (up to the cap) is shown.
+  const narrowed = Boolean(wanted && wanted.size > 0);
+  if (!narrowed && args.all !== true && rows.length > MANY_TO_PICK) {
+    return JSON.stringify({
+      ok: false,
+      needsNarrowing: true,
+      count: rows.length,
+      instruction:
+        `There are ${rows.length} to choose from — too many for one list. Ask ONE short question to narrow it ` +
+        '("this week, a certain date, or something specific?"), then call present_delete_picker again with the ids that fit, from the agenda. ' +
+        'If they say "all of them", call again with all: true.',
+    });
+  }
   rows = rows.slice(0, 30);
 
   if (rows.length === 0) {

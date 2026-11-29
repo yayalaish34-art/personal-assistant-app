@@ -75,6 +75,31 @@ describe('the delete list', () => {
     expect(result.instruction).toContain('do NOT call any delete tool');
   });
 
+  it('asks one question first when there are many, and lists them all when asked', async () => {
+    const many = snapshot();
+    many.tasks = Array.from({ length: 20 }, (_, i) => ({
+      id: `m${i}`,
+      title: `משימה ${i}`,
+      dueAt: null,
+      isDone: false,
+    })) as Snapshot['tasks'];
+    const run = async (args: Record<string, unknown>) => {
+      const actions: VoiceAction[] = [];
+      const { content } = await executeToolCall(
+        'present_delete_picker',
+        JSON.stringify(args),
+        { ...input(), snapshot: many },
+        actions,
+      );
+      return { result: JSON.parse(content), actions };
+    };
+    const first = await run({ kind: 'tasks' });
+    expect(first.result.needsNarrowing).toBe(true);
+    expect(first.actions).toHaveLength(0);
+    expect(items((await run({ kind: 'tasks', all: true })).actions)).toHaveLength(20);
+    expect(items((await run({ kind: 'tasks', ids: ['m1', 'm2'] })).actions)).toHaveLength(2);
+  });
+
   it('says so when there is nothing to delete', async () => {
     const { result, actions } = await call({ kind: 'shopping' });
     expect(result.empty).toBe(true);

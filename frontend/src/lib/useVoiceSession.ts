@@ -149,6 +149,9 @@ export type Line = {
   restored?: boolean;
 };
 
+/** How long after the last tap on the screen the mic listens again. */
+const SCREEN_BUSY_MS = 4_000;
+
 /** How long the thread on screen waits to settle before it is written down. */
 const LINES_SAVE_MS = 800;
 
@@ -175,6 +178,8 @@ export interface VoiceSession {
   toggleDeletePick: (lineId: string, itemId: string) => void;
   /** Deletes the ticked rows of a delete list. */
   deletePicked: (lineId: string) => void;
+  /** Puts back what a delete list deleted, from the card itself. */
+  undoDeleted: (lineId: string) => void;
   /** Stops her speaking: any touch on the screen means the user is busy with it. */
   hush: () => void;
   /** Settle a debt from a debt card. */
@@ -259,6 +264,23 @@ export function useVoiceSession(options: {
   const promptingRef = useRef(0);
   /** `hush`, for the handlers above where it is declared. */
   const hushRef = useRef<() => void>(() => undefined);
+  /**
+   * The user is working the screen — ticking, tapping a button. She may
+   * finish what she was saying, but the mic stops listening, so the room
+   * (or the user muttering at the list) is not taken for a request. It
+   * listens again a few seconds after the last tap; while the text box is
+   * in use it stays off until that is done too.
+   */
+  const busyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const screenBusyRef = useRef<() => void>(() => undefined);
+  screenBusyRef.current = () => {
+    sessionRef.current?.setMuted(true);
+    if (busyTimerRef.current) clearTimeout(busyTimerRef.current);
+    busyTimerRef.current = setTimeout(() => {
+      busyTimerRef.current = null;
+      sessionRef.current?.setMuted(typingRef.current);
+    }, SCREEN_BUSY_MS);
+  };
   /** The lines last written to storage, so an unchanged thread is not written again. */
   const savedLinesRef = useRef<Line[]>([]);
 
@@ -771,7 +793,8 @@ export function useVoiceSession(options: {
 
   const setTyping = useCallback((typing: boolean) => {
     typingRef.current = typing;
-    sessionRef.current?.setMuted(typing);
+    // Closing the keyboard does not cut short a pause from a tap.
+    sessionRef.current?.setMuted(typing || busyTimerRef.current !== null);
   }, []);
 
   /**
@@ -875,9 +898,11 @@ export function useVoiceSession(options: {
    * the wrong row and there was no undoing it from here.
    */
   const ticksRef = useRef(new Map<string, AppliedChange[]>());
+  /** What each delete card deleted, for its own undo button. */
+  const deleteUndoRef = useRef(new Map<string, AppliedChange[]>());
   const checkItem = useCallback(
     (lineId: string, itemId: string) => {
-      hushRef.current();
+      screenBusyRef.current();
       const line = linesRef.current.find((l) => l.id === lineId);
       if (!line?.checklist || line.restored) return;
       const item = line.checklist.items.find((i) => i.id === itemId);
@@ -932,7 +957,7 @@ export function useVoiceSession(options: {
 
   const toggleDeletePick = useCallback(
     (lineId: string, itemId: string) => {
-      hushRef.current();
+      screenBusyRef.current();
       const line = linesRef.current.find((l) => l.id === lineId);
       const picker = line?.deletePicker;
       if (!picker || line.restored || picker.deleted) return;
@@ -954,7 +979,7 @@ export function useVoiceSession(options: {
    */
   const deletePicked = useCallback(
     (lineId: string) => {
-      hushRef.current();
+      screenBusyRef.current();
       const line = linesRef.current.find((l) => l.id === lineId);
       const picker = line?.deletePicker;
       if (!picker || line.restored || picker.deleted || picker.selected.length === 0) return;
@@ -965,14 +990,42 @@ export function useVoiceSession(options: {
       void applyActions(
         chosen.map((i) => ({ tool, arguments: { id: i.id, matchTitle: i.label } })),
       ).then((applied) => {
-        changed(applied);
+        // Undo lives on this card, under its button — not in the bar at the
+        // foot, which then followed the user through the rest of the talk.
+        deleteUndoRef.current.set(lineId, applied);
+        onChangedRef.current?.();
+        refreshAgenda();
         // She is told in the app's words, so her next sentence matches what happened.
         sessionRef.current?.sendContext(
           `[APP] The user deleted on screen: ${chosen.map((i) => i.label).join(', ')}. Confirm in a few words; do not delete anything yourself.`,
         );
       });
     },
-    [changed, setPicker],
+    [refreshAgenda, setPicker],
+  );
+
+  /** Puts back what this card deleted, and the card back to before. */
+  const undoDeleted = useCallback(
+    (lineId: string) => {
+      screenBusyRef.current();
+      const applied = deleteUndoRef.current.get(lineId);
+      const line = linesRef.current.find((l) => l.id === lineId);
+      if (!applied || !line?.deletePicker?.deleted) return;
+      deleteUndoRef.current.delete(lineId);
+      const back = line.deletePicker.items
+        .filter((i) => line.deletePicker!.deleted!.includes(i.id))
+        .map((i) => i.label);
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      setPicker(lineId, (p) => ({ ...p, deleted: undefined, selected: [] }));
+      void Promise.all(applied.map((c) => c.undo().catch(() => undefined))).then(() => {
+        onChangedRef.current?.();
+        refreshAgenda();
+        sessionRef.current?.sendContext(
+          `[APP] The user undid that deletion; these are back: ${back.join(', ')}. Acknowledge in a few words.`,
+        );
+      });
+    },
+    [refreshAgenda, setPicker],
   );
 
   const settleDebt = useCallback(
@@ -1024,6 +1077,7 @@ export function useVoiceSession(options: {
     checkItem,
     toggleDeletePick,
     deletePicked,
+    undoDeleted,
     hush,
     settleDebt,
     undoLast,

@@ -420,7 +420,8 @@ export const en = {
   'voice.confirmDelete': 'Delete: {{items}}?',
   'voice.pickToDelete': 'Tick what to delete',
   'voice.deleteSelected': 'Delete ({{count}})',
-  'voice.deletedCount': 'Deleted {{count}}. Undo is below.',
+  'voice.deletedCount': 'Deleted {{count}}.',
+  'voice.undoDelete': 'Undo',
   'voice.notConfigured':
     'I’m not set up on the server yet — my API key is missing or rejected. Once that’s fixed I’ll be right back.',
   'voice.drawing': 'Drawing…',

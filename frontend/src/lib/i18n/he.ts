@@ -409,7 +409,8 @@ export const he: Dict = {
   'voice.confirmDelete': 'למחוק את: {{items}}?',
   'voice.pickToDelete': 'סמנו מה למחוק',
   'voice.deleteSelected': 'מחיקה ({{count}})',
-  'voice.deletedCount': 'נמחקו {{count}}. אפשר לבטל למטה.',
+  'voice.deletedCount': 'נמחקו {{count}}.',
+  'voice.undoDelete': 'ביטול',
   'voice.notConfigured':
     'עוד לא הוגדרתי בשרת — מפתח ה-API חסר או נדחה. ברגע שזה יסודר אני חוזרת.',
   'voice.drawing': 'מציירת…',

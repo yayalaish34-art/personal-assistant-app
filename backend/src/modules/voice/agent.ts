@@ -20,6 +20,7 @@ import {
   type Point,
   type TravelLeg,
 } from './travel.js';
+import type { TravelMode as RouteMode } from '../maps/google.js';
 import { classifyErrand } from './errand-classifier.js';
 import { CATEGORY_OSM_TAGS } from './places-index.js';
 
@@ -195,6 +196,12 @@ export const profileSchema = z.object({
   moneyMood: z.enum(['safeToSpend', 'whatIsComing', 'fullPicture', 'noSurprises', 'unspecified']).optional(),
   household: z.array(z.enum(['partner', 'kids', 'parents', 'roommates', 'justMe'])).max(5).optional(),
   commute: z.enum(['car', 'transit', 'walk', 'mix', 'unspecified']).optional(),
+  /**
+   * Where "from home" and "from work" start, as the user typed them. Empty
+   * when not given: travel then starts from the phone's position.
+   */
+  homeAddress: z.string().trim().max(200).optional(),
+  workAddress: z.string().trim().max(200).optional(),
 });
 
 export type Profile = z.infer<typeof profileSchema>;
@@ -1031,7 +1038,7 @@ export const ACTION_TOOLS = [
     function: {
       name: 'check_travel',
       description:
-        "Estimate travel time from the user's current location to a destination. Call this when the user asks 'can I make it?', 'how far is X?', 'how long to get to...', or whenever you need to know travel time from where they are now. Requires the user's location to be available.",
+        "Travel time to a destination, with traffic, now or at a time in the future. Call this when the user asks 'can I make it?', 'how far is X?', 'how long to get to...', 'how long tomorrow at 8?', 'when do I need to leave to be there at 10?', or whenever you need a travel time. It starts from where the phone is unless `origin` says otherwise ('from home', 'from the office', or a place). For a trip at another time pass `departAt` (leaving then) or `arriveBy` (must be there by then) — never answer a future trip with today's traffic or from memory.",
       parameters: {
         type: 'object',
         properties: {
@@ -1040,6 +1047,21 @@ export const ACTION_TOOLS = [
             description:
               'The place to travel to — a city, a venue, an address. For a calendar entry, its title or its address exactly as the agenda writes it, in the same language: do not translate it.' +
               PLACE_WORDS_HELP,
+          },
+          origin: {
+            type: 'string',
+            description:
+              'Where the trip starts, only when it is not where the phone is now: "home" or "work" for the addresses in their profile (in Hebrew "הבית", "העבודה" are fine too), or a place name / address as the user said it, in their language.',
+          },
+          departAt: {
+            type: 'string',
+            description:
+              'When they leave, ISO 8601 with the timezone offset, for a trip later than now ("tomorrow at 8" → that date at 08:00). Omit for leaving now.',
+          },
+          arriveBy: {
+            type: 'string',
+            description:
+              'When they must be there, ISO 8601 with the offset ("I need to be there at 10 tomorrow"). The answer then says when to leave. Use this OR departAt, not both.',
           },
           confirmedFar: { type: 'boolean', description: CONFIRMED_FAR_HELP },
         },
@@ -1400,6 +1422,9 @@ const ARG_SCHEMAS = {
   }),
   check_travel: z.object({
     destination: z.string().min(1).max(200),
+    origin: z.string().min(1).max(200).optional(),
+    departAt: z.string().max(40).optional(),
+    arriveBy: z.string().max(40).optional(),
     confirmedFar: z.boolean().optional(),
   }),
   find_free_time: z.object({
@@ -1847,6 +1872,11 @@ function describeProfile(p: Profile): string {
   }
   if (p.household && p.household.length > 0) {
     lines.push(`- Household: ${p.household.join(', ')}. Factor these people into schedules — pickups, meals, hosting, shared errands. Before proposing shared tasks or outings, note that another person's availability may matter.`);
+  }
+  // Only whether they exist: the addresses themselves stay with the tool.
+  const places = [p.homeAddress?.trim() ? 'home' : null, p.workAddress?.trim() ? 'work' : null].filter(Boolean);
+  if (places.length > 0) {
+    lines.push(`- Saved addresses: ${places.join(' and ')}. "From home" / "from work" → check_travel with origin "${places[0]}".`);
   }
   if (p.commute && p.commute !== 'unspecified') {
     lines.push(`- Primary transport: ${p.commute}. Use this when estimating travel — 'car' = add parking; 'transit' = add wait and walk-to-stop time, so leave-by is earlier; 'walk' = prefer nearby errands and flag anything beyond ~20 min; 'mix' = ask the first time.`);
@@ -3060,8 +3090,41 @@ async function answerTravelCheck(
     return JSON.stringify({ ok: false, error: 'No destination given.' });
   }
 
-  if (!input.location) {
-    return JSON.stringify({ ok: false, error: 'The user\'s location is not available. Ask them to enable location services.' });
+  // ── Where from ──
+  // The phone's position unless she was told otherwise. "From home" and
+  // "from work" are the profile's addresses; anything else is a place.
+  const originText = typeof args.origin === 'string' ? args.origin.trim() : '';
+  let origin: Point | null = null;
+  let originLabel: string | null = null;
+  if (originText) {
+    const plain = originText.replace(/^מ(?=ה)/, '').trim();
+    const isHome = /^(home|my home|ה?בית|הבית שלי)$/i.test(plain);
+    const isWork = /^(work|the office|office|ה?עבודה|ה?משרד)$/i.test(plain);
+    const saved = isHome ? input.profile?.homeAddress : isWork ? input.profile?.workAddress : undefined;
+    if ((isHome || isWork) && !saved?.trim()) {
+      return JSON.stringify({
+        ok: false,
+        needsOrigin: true,
+        error: `No ${isHome ? 'home' : 'work'} address is saved in the profile.`,
+        instruction:
+          `Ask once, in one short sentence, what the ${isHome ? 'home' : 'work'} address is, then call check_travel again with that address as origin. ` +
+          'Mention that they can save it in Settings so you will not ask again.',
+      });
+    }
+    const text = saved?.trim() || originText;
+    if (latinPlaceInHebrew(text, input)) return hebrewPlaceRefusal(text);
+    origin = await geocode(text);
+    if (!origin) {
+      return JSON.stringify({ ok: false, error: `Could not find the starting point "${text}" on the map.` });
+    }
+    originLabel = isHome ? 'home' : isWork ? 'work' : text;
+  } else if (!input.location) {
+    return JSON.stringify({
+      ok: false,
+      error: "The user's location is not available.",
+      instruction:
+        'Ask where they are leaving from (or to enable location services), then call check_travel again with that place as origin.',
+    });
   }
 
   // "How long to the dentist?" arrives as the event's title. Geocoding the
@@ -3085,7 +3148,8 @@ async function answerTravelCheck(
   const place = named?.location?.trim() ?? destination;
   if (!named && latinPlaceInHebrew(destination, input)) return hebrewPlaceRefusal(destination);
 
-  const from = { latitude: input.location.latitude, longitude: input.location.longitude };
+  const from =
+    origin ?? { latitude: input.location!.latitude, longitude: input.location!.longitude };
   // A calendar entry that already carries its coordinates is never geocoded
   // again — that is the whole point of saving them.
   let to = (named ? eventPoint(named) : null) ?? (await geocode(place));
@@ -3111,24 +3175,85 @@ async function answerTravelCheck(
 
   const km = distanceKm(from, to);
   const floor = travelMinutes(km);
-  // The user asked about leaving from here, now — the one question where live
-  // traffic is the whole answer, so this is the place the Pro request is
-  // spent. Under ~1 km it is not worth paying for.
-  const live = km >= 1 ? await drivingMinutes(from, to, { traffic: true }) : null;
+
+  // ── How: the way they get around, from the questionnaire ──
+  const commute = input.profile?.commute;
+  const mode: RouteMode = commute === 'transit' ? 'TRANSIT' : commute === 'walk' ? 'WALK' : 'DRIVE';
+  const modeWord = mode === 'TRANSIT' ? 'public transport' : mode === 'WALK' ? 'walking' : 'driving';
+
+  // ── When ──
+  // A trip later than now is asked about at its own hour: Google forecasts
+  // the traffic for it. "Arrive by" is answered with a time to leave, so the
+  // route is asked for at a first guess of that departure.
+  const zone = input.timezone;
+  const parse = (v: unknown) => {
+    const ms = typeof v === 'string' ? Date.parse(v) : NaN;
+    return Number.isFinite(ms) ? ms : null;
+  };
+  const LATER_MS = 5 * 60_000;
+  const departMs = parse(args.departAt);
+  const arriveMs = parse(args.arriveBy);
+  let leaveMs: number | null = departMs !== null && departMs > nowMs + LATER_MS ? departMs : null;
+  if (arriveMs !== null) {
+    const guess = arriveMs - (Math.round(floor * 1.3) + 10) * 60_000;
+    leaveMs = guess > nowMs + LATER_MS ? guess : null;
+  }
+  const planned = leaveMs !== null;
+
+  // Under ~1 km a drive is not worth paying for; a walk or a bus still is.
+  const live =
+    km >= 1 || mode !== 'DRIVE'
+      ? await drivingMinutes(from, to, {
+          traffic: true,
+          mode,
+          ...(planned ? { departAt: new Date(leaveMs!) } : {}),
+        })
+      : null;
+  const minutes = live ?? floor;
+
+  const at = (ms: number) => localWhen(new Date(ms).toISOString(), zone, nowMs);
+  const leaveBy = arriveMs !== null && live !== null ? arriveMs - minutes * 60_000 : null;
+  const alreadyLate = leaveBy !== null && leaveBy < nowMs;
+
+  const fromName =
+    originLabel ??
+    input.location?.city ??
+    `${from.latitude.toFixed(3)}, ${from.longitude.toFixed(3)}`;
+
+  let instruction: string;
+  if (approximate) {
+    instruction = `The exact address was not on the map, so this is to ${approximate} in general. Say it as a rough estimate to ${approximate}, e.g. "about 20 minutes to Ramat Gan".`;
+  } else if (live === null) {
+    // A straight-line floor is optimistic by construction. Never turn it into
+    // a time to leave: leaving by it makes the user late.
+    instruction = planned || arriveMs !== null
+      ? 'There is no traffic forecast for that time right now: this is only a straight-line minimum. Say the trip takes at least about this long, that traffic at that hour is unknown, and suggest asking again closer to the time. Do NOT give a time to leave.'
+      : `This is a minimum estimate (straight-line distance + fixed overhead); real ${modeWord} may take longer. Say it naturally, e.g. "at least about 40 minutes from where you are".`;
+  } else if (arriveMs !== null) {
+    instruction = alreadyLate
+      ? `With ${modeWord} it takes about ${minutes} minutes, so to arrive by ${at(arriveMs)} they would have had to leave at ${at(leaveBy!)} — that is already past. Say so plainly and give the realistic arrival if they leave now.`
+      : `With ${modeWord} it takes about ${minutes} minutes${mode === 'DRIVE' ? ' with the traffic expected then' : ''}. To arrive by ${at(arriveMs)}, they should leave by ${at(leaveBy!)}. Say both in one short sentence, e.g. "about 35 minutes with traffic, so leave by 9:25".`;
+  } else if (planned) {
+    instruction = `This is ${mode === 'DRIVE' ? "Google's traffic forecast" : `the ${modeWord} time`} for leaving ${at(leaveMs!)}. Say it naturally, e.g. "leaving tomorrow at 8 it should take about 35 minutes with traffic".`;
+  } else {
+    instruction = mode === 'DRIVE'
+      ? 'This is a real driving time with current traffic. Say it naturally, e.g. "about 40 minutes with traffic right now".'
+      : `This is a real ${modeWord} time for leaving now. Say it naturally.`;
+  }
 
   return JSON.stringify({
     ok: true,
-    from: input.location.city ?? `${from.latitude.toFixed(3)}, ${from.longitude.toFixed(3)}`,
+    from: fromName,
     to: named ? `${named.title} (${place})` : destination,
+    mode: modeWord,
     distanceKm: Math.round(km),
-    estimatedMinutes: live ?? floor,
-    withTraffic: live !== null,
+    estimatedMinutes: minutes,
+    withTraffic: live !== null && mode === 'DRIVE',
+    ...(planned ? { departAt: at(leaveMs!) } : {}),
+    ...(arriveMs !== null ? { arriveBy: at(arriveMs) } : {}),
+    ...(leaveBy !== null ? { leaveBy: at(leaveBy), alreadyLate } : {}),
     ...(approximate ? { approximateTo: approximate } : {}),
-    instruction: approximate
-      ? `The exact address was not on the map, so this is to ${approximate} in general. Say it as a rough estimate to ${approximate}, e.g. "about 20 minutes to Ramat Gan".`
-      : live !== null
-        ? 'This is a real driving time with current traffic. Say it naturally, e.g. "about 40 minutes with traffic right now".'
-        : 'This is a minimum estimate (straight-line distance + fixed overhead). Real driving may take longer in traffic. Say the estimate naturally, e.g. "about 40 minutes from where you are".',
+    instruction,
   });
 }
 

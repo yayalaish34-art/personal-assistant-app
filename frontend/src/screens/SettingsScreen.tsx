@@ -832,6 +832,33 @@ export default function SettingsScreen() {
           />
 
           <Text style={[styles.fieldLabel, alignStartStyle, { marginTop: spacing.md }]}>
+            {t('profile.homeAddress')}
+          </Text>
+          <TextInput
+            value={profile.homeAddress}
+            onChangeText={(homeAddress) => setProfile((p) => ({ ...p, homeAddress }))}
+            placeholder={t('profile.homeAddressPlaceholder')}
+            placeholderTextColor={colors.textMuted}
+            selectionColor={NIGHT.blue[0]}
+            style={[styles.input, alignStartStyle]}
+            maxLength={200}
+            autoCorrect={false}
+          />
+          <Text style={[styles.fieldLabel, alignStartStyle, { marginTop: spacing.md }]}>
+            {t('profile.workAddress')}
+          </Text>
+          <TextInput
+            value={profile.workAddress}
+            onChangeText={(workAddress) => setProfile((p) => ({ ...p, workAddress }))}
+            placeholder={t('profile.workAddressPlaceholder')}
+            placeholderTextColor={colors.textMuted}
+            selectionColor={NIGHT.blue[0]}
+            style={[styles.input, alignStartStyle]}
+            maxLength={200}
+            autoCorrect={false}
+          />
+
+          <Text style={[styles.fieldLabel, alignStartStyle, { marginTop: spacing.md }]}>
             {t('onboarding.fixed.title')}
           </Text>
           <TextInput

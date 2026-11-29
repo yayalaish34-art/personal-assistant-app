@@ -163,26 +163,33 @@ export interface RouteResult {
  * The field mask asks for duration and distance only, which keeps both at
  * their base SKU.
  */
+export type TravelMode = 'DRIVE' | 'TRANSIT' | 'WALK';
+
 export async function googleRoute(
   from: LatLng,
   to: LatLng,
-  opts: { traffic: boolean; departAt?: Date },
+  opts: { traffic: boolean; departAt?: Date; mode?: TravelMode },
 ): Promise<RouteResult | null> {
   const waypoint = (p: LatLng) => ({
     location: { latLng: { latitude: p.latitude, longitude: p.longitude } },
   });
+  const mode = opts.mode ?? 'DRIVE';
+  // Traffic is a driving question; a bus timetable or a walk has none.
+  const traffic = mode === 'DRIVE' && opts.traffic;
   const payload: Record<string, unknown> = {
     origin: waypoint(from),
     destination: waypoint(to),
-    travelMode: 'DRIVE',
-    routingPreference: opts.traffic ? 'TRAFFIC_AWARE' : 'TRAFFIC_UNAWARE',
+    travelMode: mode,
+    ...(mode === 'DRIVE' ? { routingPreference: traffic ? 'TRAFFIC_AWARE' : 'TRAFFIC_UNAWARE' } : {}),
   };
   // Google rejects a departure time in the past; omit it and "now" is used.
-  if (opts.traffic && opts.departAt && opts.departAt.getTime() > Date.now() + 60_000) {
+  // With traffic, a future one gets Google's forecast for that hour —
+  // tomorrow at 8 is not the road as it is right now.
+  if ((traffic || mode === 'TRANSIT') && opts.departAt && opts.departAt.getTime() > Date.now() + 60_000) {
     payload.departureTime = opts.departAt.toISOString();
   }
   const body = (await send(
-    opts.traffic ? 'routes_pro' : 'routes_essentials',
+    traffic ? 'routes_pro' : 'routes_essentials',
     ROUTES_URL,
     {
       method: 'POST',
@@ -192,7 +199,7 @@ export async function googleRoute(
       },
       body: JSON.stringify(payload),
     },
-    `מסלול${opts.traffic ? ' עם פקקים' : ''}: ${fmt(from)} → ${fmt(to)}`,
+    `מסלול${traffic ? ' עם פקקים' : ''}${mode !== 'DRIVE' ? ` (${mode})` : ''}: ${fmt(from)} → ${fmt(to)}`,
   )) as { routes?: { duration?: string; distanceMeters?: number }[] } | null;
   const route = body?.routes?.[0];
   const seconds = route?.duration ? Number.parseFloat(route.duration) : NaN;
@@ -200,7 +207,7 @@ export async function googleRoute(
   return {
     minutes: Math.round(seconds / 60),
     distanceKm: Math.round(((route.distanceMeters ?? 0) / 1000) * 10) / 10,
-    withTraffic: opts.traffic,
+    withTraffic: traffic,
   };
 }
 

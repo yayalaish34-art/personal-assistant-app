@@ -2,7 +2,14 @@ import { logger } from '../../lib/logger.js';
 import { distanceKm as geoDistanceKm, type Point as GeoPoint } from './travel-geo.js';
 import { findNearby } from './places-index.js';
 import { TtlCache, normalizePlaceText, roundCoord } from '../maps/cache.js';
-import { CATEGORY_GOOGLE_TYPES, googleGeocode, googleNearby, googleRoute, isGoogleEnabled } from '../maps/google.js';
+import {
+  CATEGORY_GOOGLE_TYPES,
+  googleGeocode,
+  googleNearby,
+  googleRoute,
+  isGoogleEnabled,
+  type TravelMode,
+} from '../maps/google.js';
 import { GOOGLE_PAGE, learnedNearby, rememberNearby } from '../maps/place-store.js';
 import { logMapsEvent } from '../maps/budget.js';
 
@@ -258,10 +265,24 @@ export interface DrivingRoute {
   distanceKm: number;
 }
 
-function routeKey(from: Point, to: Point, traffic: boolean): string {
+/** A planned departure is cached by its quarter hour: 08:05 and 08:10 are one forecast. */
+const DEPART_BUCKET_MS = 15 * 60_000;
+
+function routeKey(
+  from: Point,
+  to: Point,
+  traffic: boolean,
+  mode: TravelMode = 'DRIVE',
+  departAt?: Date,
+): string {
   const dp = traffic ? 2 : 3;
+  // Tomorrow's 8 o'clock is not today's road: a planned trip never answers a
+  // "now" question from the cache, or the other way round.
+  const future = departAt && departAt.getTime() > Date.now() + 60_000;
   return [
     traffic ? 'pro' : 'ess',
+    mode,
+    future ? `t${Math.floor(departAt.getTime() / DEPART_BUCKET_MS)}` : 'now',
     roundCoord(from.latitude, dp),
     roundCoord(from.longitude, dp),
     roundCoord(to.latitude, 3),
@@ -280,7 +301,7 @@ const DOOR_TO_DOOR_MINUTES = 5;
 export async function drivingMinutes(
   from: Point,
   to: Point,
-  opts: { traffic?: boolean; departAt?: Date } = {},
+  opts: { traffic?: boolean; departAt?: Date; mode?: TravelMode } = {},
 ): Promise<number | null> {
   return (await drivingRoute(from, to, opts))?.minutes ?? null;
 }
@@ -289,11 +310,12 @@ export async function drivingMinutes(
 export async function drivingRoute(
   from: Point,
   to: Point,
-  opts: { traffic?: boolean; departAt?: Date } = {},
+  opts: { traffic?: boolean; departAt?: Date; mode?: TravelMode } = {},
 ): Promise<DrivingRoute | null> {
   if (!isGoogleEnabled()) return null;
-  const traffic = opts.traffic === true;
-  const key = routeKey(from, to, traffic);
+  const mode = opts.mode ?? 'DRIVE';
+  const traffic = opts.traffic === true && mode === 'DRIVE';
+  const key = routeKey(from, to, traffic, mode, opts.departAt);
   const hit = routeCache.get(key);
   if (hit !== undefined) {
     if (hit !== null) {
@@ -305,7 +327,7 @@ export async function drivingRoute(
     }
     return hit;
   }
-  const route = await googleRoute(from, to, { traffic, departAt: opts.departAt });
+  const route = await googleRoute(from, to, { traffic, departAt: opts.departAt, mode });
   // A failure is remembered briefly so one bad pair cannot burn a request on
   // every candidate the scheduler tries.
   if (!route) {

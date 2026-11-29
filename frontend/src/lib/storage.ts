@@ -108,6 +108,10 @@ export type Profile = {
   household: Array<'partner' | 'kids' | 'parents' | 'roommates' | 'justMe'>;
   /** Primary way of getting around. Improves travel-time math. */
   commute: 'car' | 'transit' | 'walk' | 'mix' | 'unspecified';
+  /** Where "from home" starts, as typed. Empty: travel starts at the phone. */
+  homeAddress: string;
+  /** Where "from work" starts, as typed. */
+  workAddress: string;
 };
 
 export const defaultProfile: Profile = {
@@ -142,6 +146,8 @@ export const defaultProfile: Profile = {
   moneyMood: 'unspecified',
   household: [],
   commute: 'unspecified',
+  homeAddress: '',
+  workAddress: '',
 };
 
 async function getJSON<T>(key: string, fallback: T): Promise<T> {

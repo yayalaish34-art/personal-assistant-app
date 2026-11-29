@@ -121,6 +121,7 @@ type StepId =
   | 'reminder'
   | 'types'
   | 'fixed'
+  | 'addresses'
   | 'permissions';
 
 const STEPS: StepId[] = [
@@ -144,6 +145,7 @@ const STEPS: StepId[] = [
   'buffer',
   'reminder',
   'commute',
+  'addresses',
   'types',
   'household',
   'fixed',
@@ -188,6 +190,7 @@ const STEP_SKIN: Record<StepId, { tile: AuraKey; Icon: typeof Mic }> = {
   moneyMood: { tile: 'green', Icon: Wallet },
   household: { tile: 'yellow', Icon: House },
   commute: { tile: 'blue', Icon: Car },
+  addresses: { tile: 'green', Icon: House },
 };
 
 /** The three things worth knowing before answering anything. */
@@ -928,6 +931,35 @@ export default function OnboardingScreen({ onDone }: { onDone: () => void }) {
             </StepIn>
           ) : null}
 
+          {step === 'addresses' ? (
+            <StepIn heading={heading} delay={ANSWERS_AT}>
+              {/* Both optional: they only make "how long from home / from
+                  work" possible. Without them travel starts at the phone. */}
+              <Text style={[styles.addressLabel, start]}>{t('profile.homeAddress')}</Text>
+              <TextInput
+                value={profile.homeAddress}
+                onChangeText={(homeAddress) => patch({ homeAddress })}
+                placeholder={t('profile.homeAddressPlaceholder')}
+                placeholderTextColor={colors.textMuted}
+                selectionColor={NIGHT.blue[0]}
+                style={[styles.input, start]}
+                maxLength={200}
+                autoCorrect={false}
+              />
+              <Text style={[styles.addressLabel, start]}>{t('profile.workAddress')}</Text>
+              <TextInput
+                value={profile.workAddress}
+                onChangeText={(workAddress) => patch({ workAddress })}
+                placeholder={t('profile.workAddressPlaceholder')}
+                placeholderTextColor={colors.textMuted}
+                selectionColor={NIGHT.blue[0]}
+                style={[styles.input, start]}
+                maxLength={200}
+                autoCorrect={false}
+              />
+            </StepIn>
+          ) : null}
+
           {step === 'fixed' ? (
             <StepIn heading={heading} delay={ANSWERS_AT}>
               <TextInput
@@ -1199,6 +1231,13 @@ const styles = themed(() =>
       color: colors.text,
     },
     inputTall: { minHeight: 110 },
+    addressLabel: {
+      fontSize: 13,
+      ...font(600),
+      color: colors.textMuted,
+      marginTop: spacing.md,
+      marginBottom: 6,
+    },
 
     sleepPrompt: { ...font(600), fontSize: 13.5, color: colors.textMuted, marginBottom: 8 },
 

@@ -190,6 +190,13 @@ describe('what the model is told', () => {
       inputWith(snapshotWith([{ id: 'z', title: 'זום', startsAt: local('09:00'), endsAt: local('10:00') }])),
       [],
     );
-    expect(content).toBe('{"ok":true}');
+    // Nothing about a journey is added. (A Hebrew conversation now also gets
+    // the spoken form of the times — see spoken.ts — which is the one change
+    // to this result and is pinned in spoken.test.ts.)
+    const result = JSON.parse(content);
+    expect(result.ok).toBe(true);
+    expect(result.travel).toBeUndefined();
+    expect(result.instruction).toBeUndefined();
+    expect(Object.keys(result).sort()).toEqual(['ok', 'spoken']);
   });
 });

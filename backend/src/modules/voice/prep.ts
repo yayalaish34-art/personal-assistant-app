@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 import type { Snapshot, VoiceAction, VoiceTurnInput } from './agent.js';
 import { today } from './availability.js';
+import { spokenClock } from './spoken.js';
 import { distanceKm, drivingMinutes, eventPoint, geocode, travelMinutes, type Point } from './travel.js';
 import type { TravelMode as RouteMode } from '../maps/google.js';
 
@@ -492,6 +493,18 @@ export async function answerPlanPrep(
       arrive: t(times.arriveMs),
       meetingStarts: t(startMs),
     },
+    // The same moments as Israelis say them ("שבע וחצי בבוקר"), Hebrew only.
+    // The model reads these aloud instead of turning "07:40" into words.
+    ...(input.language === 'he'
+      ? {
+          spoken: {
+            getReady: spokenClock('he', zone, times.prepMs),
+            leave: spokenClock('he', zone, times.leaveMs),
+            arrive: spokenClock('he', zone, times.arriveMs),
+            meetingStarts: spokenClock('he', zone, startMs),
+          },
+        }
+      : {}),
     assumptions: { marginMinutes, prepMinutes },
     travelSource: estimate ? 'rough estimate (at least)' : sourceWords,
     reliable: !estimate,

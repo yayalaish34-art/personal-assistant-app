@@ -327,6 +327,27 @@ voiceRouter.post(
 const toolBody = contextBody.extend({
   name: z.string().min(1).max(64),
   arguments: z.record(z.string(), z.unknown()).default({}),
+  /**
+   * What the user just said, as the phone heard it. The server cannot hear the
+   * live audio, so this is how it learns how long and how complicated the
+   * request was (request_checklist) and whether "from the list" was said
+   * (the item-versus-event guard). Optional: an older build sends nothing.
+   */
+  request: z.string().max(8000).optional(),
+  /**
+   * The tools called since that request began, kept by the phone. Only sent
+   * with request_checklist, which compares the model's list with them.
+   */
+  calls: z
+    .array(
+      z.object({
+        name: z.string().max(64),
+        title: z.string().max(200).optional(),
+        ok: z.boolean(),
+      }),
+    )
+    .max(60)
+    .optional(),
 });
 
 voiceRouter.post(
@@ -340,7 +361,11 @@ voiceRouter.post(
     const { content } = await executeToolCall(
       body.name,
       JSON.stringify(body.arguments),
-      turnInput(body),
+      {
+        ...turnInput(body),
+        ...(body.request ? { request: body.request } : {}),
+        ...(body.calls ? { calls: body.calls } : {}),
+      },
       actions,
     );
     // The same line /voice/turn writes, per call: what she asked for, what she

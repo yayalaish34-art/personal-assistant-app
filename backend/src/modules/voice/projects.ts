@@ -1070,6 +1070,8 @@ export function describeTaskExtras(t: SnapTask, snapshot: Snapshot): string {
   const bits: string[] = [];
   if (t.priority) bits.push(`priority ${t.priority}`);
   if (t.durationMinutes) bits.push(`${t.durationMinutes} min`);
+  // An errand tied to a place: fit_errands uses it to find a meeting nearby.
+  if (t.locationHint) bits.push(`place "${t.locationHint}"`);
   if (t.projectId) {
     const p = (snapshot.projects ?? []).find((x) => x.id === t.projectId);
     if (p) bits.push(`project "${p.title}"`);

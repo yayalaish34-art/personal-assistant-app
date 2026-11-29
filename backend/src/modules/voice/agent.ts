@@ -45,6 +45,32 @@ import {
   describeProjects,
   describeTaskExtras,
 } from './projects.js';
+import {
+  PLANNING_ARG_SCHEMAS,
+  PLANNING_RULES,
+  PLANNING_TOOLS,
+  answerPlanWeek,
+  answerPlanWorkBlocks,
+} from './planning.js';
+import {
+  ERRAND_ARG_SCHEMAS,
+  ERRAND_RULES,
+  ERRAND_TOOLS,
+  answerFitErrands,
+  clashPriorities,
+  priorityFacts,
+} from './errands.js';
+import { LISTS_RULES, reviewListVsEvent, withRelatedGroceries } from './listlinks.js';
+import {
+  CHECKLIST_ARG_SCHEMAS,
+  CHECKLIST_RULES,
+  CHECKLIST_TOOLS,
+  answerRequestChecklist,
+  describeCall,
+  type ToolCallRecord,
+} from './checklist.js';
+import { STATUS_ARG_SCHEMAS, STATUS_RULES, STATUS_TOOLS, answerWhatsDone } from './status.js';
+import { SPOKEN_RULES, spokenClock, spokenField } from './spoken.js';
 
 /**
  * The one way past the "too close to an event with no place" check. Only
@@ -111,6 +137,8 @@ export const snapshotSchema = z.object({
         dependsOn: z.array(z.string()).max(30).nullish(),
         durationMinutes: z.number().positive().finite().nullish(),
         priority: z.enum(['Low', 'Medium', 'High']).nullish(),
+        /** The place an errand belongs to ("the pharmacy on Herzl"), if the user gave one. */
+        locationHint: z.string().max(200).nullish(),
       }),
     )
     .max(200)
@@ -160,10 +188,30 @@ export const snapshotSchema = z.object({
         name: z.string(),
         quantity: z.string().nullish(),
         isBought: z.boolean().default(false),
+        note: z.string().nullish(),
+        /** The event this was added for, in the same request (see listlinks.ts). */
+        forEventId: z.string().max(200).nullish(),
       }),
     )
     .max(200)
     .default([]),
+  /**
+   * What became of the last changes she prepared, kept by the phone because the
+   * approval cards live there (see status.ts). Newest first, at most 20.
+   */
+  recentChanges: z
+    .array(
+      z.object({
+        tool: z.string().max(60),
+        verb: z.string().max(80).nullish(),
+        title: z.string().max(200),
+        detail: z.string().max(300).nullish(),
+        at: z.string().max(40),
+        outcome: z.enum(['approved', 'cancelled', 'waiting']),
+      }),
+    )
+    .max(30)
+    .optional(),
   /** Income and expenses, this month and the one before. */
   money: z
     .array(
@@ -453,6 +501,13 @@ export const ACTION_TOOLS = [
   ...PREP_TOOLS,
   // create_project, delay_task, project_status — defined in projects.ts.
   ...PROJECT_TOOLS,
+  // plan_work_blocks, plan_week — defined in planning.ts.
+  ...PLANNING_TOOLS,
+  // fit_errands — defined in errands.ts.
+  ...ERRAND_TOOLS,
+  // request_checklist — defined in checklist.ts; whats_done — defined in status.ts.
+  ...CHECKLIST_TOOLS,
+  ...STATUS_TOOLS,
   {
     type: 'function' as const,
     function: {
@@ -1376,6 +1431,12 @@ const ARG_SCHEMAS = {
   ...PREP_ARG_SCHEMAS,
   // create_project, delay_task, project_status — defined in projects.ts.
   ...PROJECT_ARG_SCHEMAS,
+  // plan_work_blocks, plan_week — planning.ts; fit_errands — errands.ts;
+  // request_checklist — checklist.ts; whats_done — status.ts.
+  ...PLANNING_ARG_SCHEMAS,
+  ...ERRAND_ARG_SCHEMAS,
+  ...CHECKLIST_ARG_SCHEMAS,
+  ...STATUS_ARG_SCHEMAS,
   check_shopping_item: z.object({ id: z.string().min(1), matchTitle: z.string().min(1) }),
   remove_shopping_item: z.object({ id: z.string().min(1), matchTitle: z.string().min(1) }),
   delete_money_entry: z.object({ id: z.string().min(1), matchTitle: z.string().min(1) }),
@@ -2139,14 +2200,10 @@ export function buildSystemPrompt(input: {
     '  When the answer has structured content, use a visual tool instead of listing',
     '  everything out loud. Say a SHORT intro (max 15 words) and let the screen',
     '  carry the detail. Briefly confirm the important item or time aloud; read the details if asked.',
-    '- Say times the way a person would ("tomorrow at four"), never as ISO timestamps.',
-    '- In Hebrew and other languages where 24-hour digits are common on the',
-    '  clock but not in speech, ALWAYS convert to the 12-hour spoken form with',
-    '  the part of the day. "15:00" is "שלוש בצהריים", not "חמש עשרה"; "19:30"',
-    '  is "שבע וחצי בערב", not "תשע עשרה שלושים"; "07:00" is "שבע בבוקר". The',
-    '  parts of the day: בוקר (05-11), צהריים (12-14), אחר הצהריים (15-17),',
-    '  ערב (18-21), לילה (22-04). Never read the clock as a two-digit number;',
-    '  that is how a timetable talks, not a person.',
+    ...SPOKEN_RULES,
+    '- In any other language where 24-hour digits are common on the clock but',
+    '  not in speech, convert to the spoken 12-hour form with the part of the',
+    '  day; never read the clock as a two-digit number.',
     '- Never tell the user to type, tap or open a form. Anything they ask for, you do.',
     '',
     'WHAT YOU DO:',
@@ -2475,6 +2532,13 @@ export function buildSystemPrompt(input: {
     ...WHERE_TO_BUY_RULES,
     ...PREP_RULES,
     ...PROJECT_PROMPT_LINES,
+    'PLANNING, ERRANDS, LISTS AND STATUS:',
+    ...PLANNING_RULES,
+    ...ERRAND_RULES,
+    ...LISTS_RULES,
+    ...CHECKLIST_RULES,
+    ...STATUS_RULES,
+    '',
     ...(input.profile
       ? ['HOW THEIR WEEK IS SHAPED:', describeProfile(input.profile), '']
       : []),
@@ -2507,6 +2571,15 @@ export interface VoiceTurnInput {
   profile?: Profile;
   /** The phone's current GPS position, when available. */
   location?: DeviceLocation;
+  /**
+   * What the user said in the request this tool call belongs to. A text turn
+   * has it in `text`; for a live tool call the phone sends its transcript of
+   * the user's last words. Absent from an older build, and then nothing that
+   * needs it (the long-request check, the item-versus-event guard) fires.
+   */
+  request?: string;
+  /** The tools called since that request began, as the phone or this turn saw them. */
+  calls?: ToolCallRecord[];
 }
 
 export interface VoiceTurnResult {
@@ -2613,6 +2686,16 @@ export function detectForcedTool(text: string): string | null {
     return 'set_monthly_budget';
   }
 
+  // A status question — "what did you do", "was it saved". Answered from the
+  // phone's record of the approval cards (whats_done), never by preparing the
+  // change again.
+  if (
+    /מה\s+עשית|מה\s+שמרת|מה\s+הוספת|מה\s+שינית|האם\s+(?:זה\s+)?נשמר|זה\s+נשמר\s*\?|נשמר\s*\?|שמרת\s+(?:את\s+)?(?:זה|הכול|הכל)/.test(t) ||
+    /what\s+did\s+you\s+(?:do|change|add|save)|was\s+(?:it|that|everything)\s+saved|did\s+you\s+(?:save|add)\s+(?:it|that|everything)/i.test(t)
+  ) {
+    return 'whats_done';
+  }
+
   // Savings goal — "I want to save N by date".
   if (
     /אני\s+רוצ(?:ה|ת|י)\s+לחסוך|לחסוך\s+\d|לחסוך\s+(?:עד|ב)|יעד\s+חיסכון|תוכנית\s+חיסכון/.test(t) ||
@@ -2650,6 +2733,8 @@ export async function runVoiceTurn(input: VoiceTurnInput): Promise<VoiceTurnResu
   ];
 
   const actions: VoiceAction[] = [];
+  /** Every tool called so far this turn — what request_checklist compares against. */
+  const ledger: ToolCallRecord[] = [];
   let reply = '';
   /** Whether she actually consulted the calculator this turn. */
   let consulted = false;
@@ -2737,12 +2822,15 @@ export async function runVoiceTurn(input: VoiceTurnInput): Promise<VoiceTurnResu
 
     for (const call of toolCalls) {
       if (call.type !== 'function') continue;
+      // The tools of this request so far, for request_checklist to check the
+      // model's own list of parts against.
       const { content, consultedFreeTime } = await executeToolCall(
         call.function.name,
         call.function.arguments,
-        input,
+        { ...input, request: input.request ?? input.text, calls: ledger },
         actions,
       );
+      ledger.push(describeCall(call.function.name, call.function.arguments, content));
       if (consultedFreeTime) consulted = true;
       // Every tool_call must be answered or the next request is rejected.
       messages.push({ role: 'tool', tool_call_id: call.id, content });
@@ -2792,6 +2880,16 @@ export async function executeToolCall(
       return answered(answerProjectStatus(args, input, actions));
     case 'plan_prep':
       return answered(await answerPlanPrep(args, input, actions));
+    case 'plan_work_blocks':
+      return answered(await answerPlanWorkBlocks(args, input, actions));
+    case 'plan_week':
+      return answered(await answerPlanWeek(args, input, actions));
+    case 'fit_errands':
+      return answered(await answerFitErrands(args, input, actions));
+    case 'request_checklist':
+      return answered(answerRequestChecklist(args, input));
+    case 'whats_done':
+      return answered(answerWhatsDone(args, input));
     case 'suggest_opportunity':
       return answered(await answerSuggestOpportunity(args, input, actions));
     case 'check_weather':
@@ -2831,6 +2929,13 @@ export async function executeToolCall(
       return { content: await answerFreeTime(args, input, actions), consultedFreeTime: true };
   }
 
+  // "Take milk off the list" is not "delete the milk event". Checked before
+  // anything is prepared, with what the user actually said when the phone sent it.
+  const wrongKind = outcome.action
+    ? reviewListVsEvent(outcome.action, input.snapshot, input.request ?? (input.text || undefined))
+    : null;
+  if (wrongKind) return answered(wrongKind);
+
   // A time that has already gone by is asked about first, before anything
   // else is said about it: a clash or a journey at a time that is over is
   // the wrong question to be asking.
@@ -2867,11 +2972,48 @@ export async function executeToolCall(
     : null;
   if (reviewed) {
     actions.push(reviewed.action);
-    return answered(reviewed.result);
+    return answered(withSpokenTimes(reviewed.result, outcome.action, input));
   }
 
   if (outcome.action) actions.push(outcome.action);
-  return answered(outcome.result);
+  // The ordinary ending: a spoken form of the time for a Hebrew reply, and —
+  // for a deleted event — the shopping items that were for it, to ask about.
+  const result = outcome.action
+    ? withRelatedGroceries(
+        outcome.action,
+        withSpokenTimes(outcome.result, outcome.action, input),
+        input.snapshot,
+      )
+    : outcome.result;
+  return answered(result);
+}
+
+/**
+ * Puts the spoken form of an event's start and end next to its clock times.
+ *
+ * Only for a Hebrew conversation and only for a create or a move; anything
+ * else comes back unchanged. See spoken.ts for why the model is handed the
+ * words rather than trusted to convert "18:00" itself.
+ */
+function withSpokenTimes(result: string, action: VoiceAction | null, input: VoiceTurnInput): string {
+  if (!action || (action.tool !== 'create_event' && action.tool !== 'update_event')) return result;
+  if (input.language !== 'he') return result;
+  const starts = typeof action.arguments.startsAt === 'string' ? action.arguments.startsAt : null;
+  if (!starts) return result;
+  const ends = typeof action.arguments.endsAt === 'string' ? action.arguments.endsAt : null;
+  const startSpoken = spokenField(input.language, input.timezone, starts).spoken;
+  if (!startSpoken) return result;
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(result) as Record<string, unknown>;
+  } catch {
+    return result;
+  }
+  const endSpoken = ends ? spokenField(input.language, input.timezone, ends).spoken : undefined;
+  return JSON.stringify({
+    ...parsed,
+    spoken: { starts: startSpoken, ...(endSpoken ? { ends: endSpoken } : {}) },
+  });
 }
 
 /**
@@ -3664,6 +3806,17 @@ async function answerTravelCheck(
     ...(planned ? { departAt: at(leaveMs!) } : {}),
     ...(arriveMs !== null ? { arriveBy: at(arriveMs) } : {}),
     ...(leaveBy !== null ? { leaveBy: at(leaveBy), alreadyLate } : {}),
+    // The clock times as a Hebrew speaker says them aloud; the model reads
+    // these instead of converting "09:25" itself (see spoken.ts).
+    ...(input.language === 'he' && (arriveMs !== null || leaveBy !== null || planned)
+      ? {
+          spoken: {
+            ...(planned ? { departAt: spokenClock('he', zone, leaveMs!) } : {}),
+            ...(arriveMs !== null ? { arriveBy: spokenClock('he', zone, arriveMs) } : {}),
+            ...(leaveBy !== null ? { leaveBy: spokenClock('he', zone, leaveBy) } : {}),
+          },
+        }
+      : {}),
     ...(approximate ? { approximateTo: approximate } : {}),
     instruction: `${instruction} If asked where this comes from, name the source exactly as given in "source".`,
   });
@@ -5880,12 +6033,32 @@ function reviewTaskTime(action: VoiceAction, snapshot: Snapshot, zone: string): 
   const title = task ? task.title : event!.title;
   const at = clockIn(zone, Date.parse(task ? task.dueAt! : event!.startsAt));
   const what = task ? `the task "${title}" at ${at}` : `the event "${title}" (from ${at})`;
+
+  // Who should give way is a question of priority and flexibility: hand the
+  // model both sides' priorities (a task's field, an event's note) so it can
+  // recommend. Nothing is moved on its own.
+  const mine = action.tool === 'update_task' ? snapshot.tasks.find((t) => t.id === self) : undefined;
+  const existingFacts = task
+    ? priorityFacts({ title: task.title, note: task.notes, priority: task.priority }, 'task')
+    : priorityFacts(
+        { title: event!.title, note: event!.note, location: event!.location },
+        'event',
+      );
+  const incomingFacts = priorityFacts(
+    {
+      title: String(args.title ?? mine?.title ?? args.matchTitle ?? ''),
+      note: typeof args.notes === 'string' ? args.notes : mine?.notes,
+      priority: typeof args.priority === 'string' ? args.priority : mine?.priority,
+    },
+    'task',
+  );
   return JSON.stringify({
     ok: false,
     needsConfirmation: true,
     error: `Not added yet: ${what} already holds ${clock}.`,
+    ...clashPriorities(existingFacts, incomingFacts),
     instruction:
-      `Do not add it on your own. Tell the user in one short sentence that "${title}" is already at that time, and ask: put it at ${clock} anyway, or at another time? ` +
+      `Do not add it on your own. Tell the user in one short sentence that "${title}" is already at that time and which of the two you would keep, by priority and flexibility (see priorities and recommendation), then ask: put it at ${clock} anyway, or at another time? ` +
       'If they name another time, use that time. Only if they clearly say to keep this time, call the same tool again with the same arguments plus confirmedClash: true.',
   });
 }
@@ -6055,16 +6228,42 @@ async function reviewProposedTime(
         (verdict.travel ? ` Also: ${impossibleLeg(verdict.travel)}` : '')
       : impossibleLeg(verdict.travel);
 
+  // A clash: give the model both sides' priorities (an event has none of its
+  // own, so its note and title are read) so it can recommend which one should
+  // give way. It still moves nothing itself.
+  const clashing =
+    verdict.reason === 'clash'
+      ? snapshot.events.find((e) => e.title === verdict.clashWith && e.id !== movingId)
+      : undefined;
+  const movingRow = movingId ? snapshot.events.find((e) => e.id === movingId) : undefined;
+  const priorities = clashing
+    ? clashPriorities(
+        priorityFacts({ title: clashing.title, note: clashing.note, location: clashing.location }, 'event'),
+        priorityFacts(
+          {
+            title: proposed.title,
+            note: typeof args.note === 'string' ? args.note : movingRow?.note,
+            location: proposed.location,
+          },
+          'event',
+        ),
+      )
+    : null;
+
   return {
     action: offer,
     result: JSON.stringify({
       ok: false,
       error: `Not scheduled. ${because}`,
       offeredCount: verdict.options.length,
+      ...(priorities ?? {}),
       instruction:
-        verdict.options.length > 0
+        (verdict.options.length > 0
           ? 'Say briefly why it does not work and that other times are on screen to choose from. Do NOT read the times out.'
-          : 'Say briefly why it does not work, and that nothing else is free — ask what they want to do.',
+          : 'Say briefly why it does not work, and that nothing else is free — ask what they want to do.') +
+        (priorities
+          ? ' Also say, in one sentence, which of the two you would keep and which move, by priority and then flexibility (see priorities and recommendation) — as a recommendation, never as something you did.'
+          : ''),
     }),
   };
 }

@@ -176,6 +176,50 @@ function projectTaskLine(a: Record<string, unknown>, titles: Map<string, string>
     .join(' · ');
 }
 
+/** "Sun 10:00": the weekday and the clock, short, for a row that lists several times. */
+function stampLabel(iso: unknown, tag: string): string {
+  if (typeof iso !== 'string' || !iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  try {
+    const day = new Intl.DateTimeFormat(tag, { weekday: 'short' }).format(d);
+    return `${day} ${timeLabel(iso, tag)}`;
+  } catch {
+    return timeLabel(iso, tag);
+  }
+}
+
+/** One block's length: "1h" for 60, "45 min" for 45, "90 min" for 90. */
+function blockLength(minutes: number, t: Words): string {
+  if (minutes >= 60 && minutes % 60 === 0) return t('workblocks.hours', { count: minutes / 60 });
+  return t('workblocks.min', { count: minutes });
+}
+
+/**
+ * What a "Work blocks" row says: "4 × 1h · Sun 10:00, Mon 14:00, Tue 10:00, …".
+ * The blocks are the create_event changes that share a `workBlockId`; the row
+ * stands for all of them (approve it and every block is saved).
+ */
+export function workBlocksDetail(blocks: PendingAction[], tag: string, t: Words): string {
+  const rows = blocks
+    .map((b) => {
+      const start = typeof b.arguments?.startsAt === 'string' ? b.arguments.startsAt : '';
+      const end = typeof b.arguments?.endsAt === 'string' ? b.arguments.endsAt : '';
+      const minutes = Math.round((Date.parse(end) - Date.parse(start)) / 60_000);
+      return { start, minutes: Number.isFinite(minutes) && minutes > 0 ? minutes : 0 };
+    })
+    .filter((b) => b.start)
+    .sort((a, b) => a.start.localeCompare(b.start));
+  const lengths = new Set(rows.map((r) => r.minutes));
+  const count =
+    lengths.size === 1 && rows[0]!.minutes > 0
+      ? `${rows.length} × ${blockLength(rows[0]!.minutes, t)}`
+      : t('workblocks.count', { count: rows.length });
+  const SHOWN = 4;
+  const times = rows.slice(0, SHOWN).map((r) => stampLabel(r.start, tag)).filter(Boolean);
+  return [count, times.join(', ') + (rows.length > SHOWN ? ', …' : '')].filter(Boolean).join(' · ');
+}
+
 /** One change as the card shows it, or null for a tool that changes nothing. */
 export function describeChange(
   action: PendingAction,
@@ -379,8 +423,32 @@ export function describeChanges(
   // projectId; approving the row saves the project and all of them.
   const projectRows = new Map<string, PendingItem>();
   const projectTitles = new Map<string, string>();
+  // Time blocks for one big job ("Client presentation (1/4)" … "(4/4)") are ONE
+  // row — "Work blocks · Client presentation · 4 × 1h · Sun 10:00, Mon 14:00, …".
+  const blockRows = new Map<string, PendingItem>();
   for (const action of actions) {
     const a = action.arguments ?? {};
+    const blockId = action.tool === 'create_event' && typeof a.workBlockId === 'string' ? a.workBlockId : '';
+    if (blockId) {
+      const row = blockRows.get(blockId);
+      if (row) {
+        row.actions!.push(action);
+        row.detail = workBlocksDetail(row.actions!, tag, t);
+        continue;
+      }
+      const item: PendingItem = {
+        key: newKey(),
+        action,
+        actions: [action],
+        section: 'calendar',
+        verb: t('workblocks.verb'),
+        title: str(a.workBlockTitle) || str(a.title) || '—',
+        detail: workBlocksDetail([action], tag, t),
+      };
+      blockRows.set(blockId, item);
+      items.push(item);
+      continue;
+    }
     if (action.tool === 'create_project' && typeof a.projectId === 'string') {
       const item = describeChange(action, newKey(), t, tag, known, money);
       if (item) {

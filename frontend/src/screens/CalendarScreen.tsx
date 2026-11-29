@@ -598,6 +598,14 @@ export default function CalendarScreen() {
       </Entrance>
 
       <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.timeline}>
+        {/* An empty day says so first. It used to sit under the whole hour
+            rail, so finding out there was nothing meant scrolling to the
+            bottom of it. */}
+        {items.length === 0 ? (
+          <Entrance key={`empty-${shown}`} delay={stagger(contentBase, 0)} from={16}>
+            <EmptyNote />
+          </Entrance>
+        ) : null}
         {mode === 'day' ? (
           <View style={styles.timelineBody}>
             {/* The hour rail. It arrives with the view and stays while days
@@ -718,11 +726,6 @@ export default function CalendarScreen() {
           </View>
         ) : null}
 
-        {items.length === 0 ? (
-          <Entrance key={`empty-${shown}`} delay={stagger(contentBase, 0)} from={16}>
-            <EmptyNote />
-          </Entrance>
-        ) : null}
       </ScrollView>
     </Screen>
   );

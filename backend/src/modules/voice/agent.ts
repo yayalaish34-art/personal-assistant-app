@@ -607,6 +607,21 @@ export const ACTION_TOOLS = [
   {
     type: 'function' as const,
     function: {
+      name: 'confirm_changes',
+      description:
+        'The user\'s spoken answer to the changes waiting on their screen for approval. Every change you make (add, move, delete, mark done, money) is held until they approve it; after you prepare one, ask. Call this with approve: true ONLY right after they clearly said yes ("כן", "מאשר", "יאללה"), and with approve: false when they said no. Never on your own.',
+      parameters: {
+        type: 'object',
+        properties: {
+          approve: { type: 'boolean', description: 'true for their yes, false for their no.' },
+        },
+        required: ['approve'],
+      },
+    },
+  },
+  {
+    type: 'function' as const,
+    function: {
       name: 'present_confirmation',
       description:
         'Show a visual confirmation card after creating or modifying something — a task, event, expense, debt. Call alongside the tool that made the change.',
@@ -812,7 +827,7 @@ export const ACTION_TOOLS = [
     function: {
       name: 'plan_recurring_goal',
       description:
-        "Turn a recurring plan into REAL CALENDAR EVENTS in one call. Two modes:\n\n(A) SPECIFIC MODE — user named exact weekdays and a clock time ('every Monday at seven', 'כל יום שני בשעה 19', 'שני רביעי שישי ב-20:00'): pass `weekdays` + `timeOfDay` + `durationMinutes`. The handler creates one event per named weekday for the next `weeksAhead` weeks (default 2), at exactly the time given, no free-window search. If the user named days but no time, still pass `weekdays` without `timeOfDay`: nothing is created and you are told to ask for the time.\n\n(B) GOAL MODE — user named a count per week with no specific day ('three workouts this week', 'study four evenings'): pass `timesPerWeek` + optional `preferredPeriod`, and `earliestHour`/`latestHour` when the user bounded the hours ('not before 9' → earliestHour 9, 'done by 20:00' → latestHour 20). The handler searches free windows and picks that many non-adjacent slots inside those bounds.\n\nIn BOTH modes the handler creates the calendar events directly — not a proposal, actual events, pushed to the device in this turn. After this returns, confirm aloud in one short sentence what landed; do NOT call create_event for the same slots, do NOT re-propose, do NOT ask the user to confirm.",
+        "Turn a recurring plan into REAL CALENDAR EVENTS in one call. Two modes:\n\n(A) SPECIFIC MODE — user named exact weekdays and a clock time ('every Monday at seven', 'כל יום שני בשעה 19', 'שני רביעי שישי ב-20:00'): pass `weekdays` + `timeOfDay` + `durationMinutes`. The handler creates one event per named weekday for the next `weeksAhead` weeks (default 2), at exactly the time given, no free-window search. If the user named days but no time, still pass `weekdays` without `timeOfDay`: nothing is created and you are told to ask for the time.\n\n(B) GOAL MODE — user named a count per week with no specific day ('three workouts this week', 'study four evenings'): pass `timesPerWeek` + optional `preferredPeriod`, and `earliestHour`/`latestHour` when the user bounded the hours ('not before 9' → earliestHour 9, 'done by 20:00' → latestHour 20). The handler searches free windows and picks that many non-adjacent slots inside those bounds.\n\nIn BOTH modes the handler prepares the calendar events and they wait on the user's screen for approval. Before calling: if the user did not give the days and the time, ask (for a pattern like '3 workouts with rest days', propose days and times in words and ask). After this returns, say in one sentence what you prepared and ask them to approve; do NOT call create_event for the same slots.",
       parameters: {
         type: 'object',
         properties: {
@@ -1309,6 +1324,7 @@ const ARG_SCHEMAS = {
     all: z.boolean().optional(),
     title: z.string().max(200).optional(),
   }),
+  confirm_changes: z.object({ approve: z.boolean() }),
   present_confirmation: z.object({
     title: z.string().min(1).max(200),
     fields: z
@@ -2026,7 +2042,7 @@ export function buildSystemPrompt(input: {
     '  plan_recurring_goal (or several create_event in the same reply, one',
     '  per occurrence of the first ~2 weeks). plan_recurring_goal CREATES the',
     '  events itself; after it returns, do NOT call create_event for the same',
-    '  slots, do NOT re-propose. Confirm aloud what landed.',
+    '  slots, do NOT re-propose. Say what you prepared and ask for approval.',
     '- SUMMARIES ARE A TOOL, NOT A SENTENCE. "סכמי לי את היום", "how did the',
     '  day go", "what did I get done" → call end_of_day. "סיכום שבועי",',
     '  "how was my week" → call weekly_summary. Reading the counts aloud',
@@ -2192,8 +2208,8 @@ export function buildSystemPrompt(input: {
     '  twice a week", OR when they name specific weekdays and times ("workouts',
     '  every Mon, Wed, Fri at eight") — call plan_recurring_goal in this',
     '  reply. It picks the slots AND CREATES THE CALENDAR EVENTS in one call.',
-    '  You do NOT call create_event after; you do NOT re-propose or ask the',
-    '  user to confirm. Just confirm aloud in one short sentence what landed:',
+    '  You do NOT call create_event after. The events wait for the user\'s',
+    '  approval: say in one short sentence what you prepared and ask, e.g.',
     '  "I put workouts on Monday, Wednesday and Friday at eight, with a',
     '  thirty-minute heads-up." Pass reminderMinutesBefore if the user asked',
     '  for a lead ("remind me 30 min before" → reminderMinutesBefore: 30).',
@@ -2233,10 +2249,11 @@ export function buildSystemPrompt(input: {
     '- A request to delete without naming exactly what ("I want to delete tasks",',
     '  "תמחקי לי משימות") → present_delete_picker at once; never ask "which?" in words',
     '  and never show present_checklist for it (its taps mark things done).',
-    '- Deleting or cancelling more than two entries in one request ("delete all',
-    '  my tasks") needs one yes, even when told not to ask. Do not ask before',
-    '  calling: call the deletions, the app holds them and shows the list, then',
-    '  ask once. A misheard sentence must not be able to empty a list.',
+    '- Every change (add, move, delete, mark done, money) waits on the user\'s',
+    '  screen for approval. Prepare it, say in one sentence what you prepared, and',
+    '  ask them to approve. Never say it is done until it was approved.',
+    '- Never pick a day or time the user did not give; ask. For a pattern ("3',
+    '  workouts with rest days") propose days and times in words and ask first.',
     '- If a request is missing a time you cannot reasonably guess, ask one short question.',
     '- After acting, say what you did in one sentence.',
     '- For anything about their schedule, answer from the agenda below. Asked',
@@ -2601,6 +2618,10 @@ export async function executeToolCall(
       return answered(await answerCheckWeather(args, input));
     case 'present_delete_picker':
       return answered(answerDeletePicker(args, input, actions));
+    case 'confirm_changes':
+      // Settled on the phone, which holds the card; here only so a server-run
+      // turn has an answer for it.
+      return answered(JSON.stringify({ ok: true, note: 'Handled by the app.' }));
     case 'plan_recurring_goal':
       return answered(await answerPlanRecurringGoal(args, input, actions));
     case 'cluster_errands':

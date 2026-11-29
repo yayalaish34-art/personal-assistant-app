@@ -52,6 +52,12 @@ const YES = /^\s*(כן|בטח|בסדר|נכון|סגור|יאללה|אוקיי|�
 const NO =
   /(^|[\s.,!?])(לא|אל|עזבי|עזוב|עזבו|בטלי|בטל|תבטלי|רגע|no|nope|don'?t|cancel|stop|wait)(?=$|[\s.,!?])/i;
 
+/** A clear yes at the start of what was said, with no "no" anywhere in it. */
+export function isClearYes(words: string): boolean {
+  const w = words.trim();
+  return YES.test(w) && !NO.test(w);
+}
+
 type Call = { name: string; args?: Record<string, unknown> };
 
 export type Screened<T> =

@@ -8,6 +8,7 @@ import { t, locale, getVoiceLanguage } from './i18n';
 import { startLocationTracking, stopLocationTracking } from './location';
 import { isLikelyNoise } from './noiseFilter';
 import { requestMicrophone } from './permissions';
+import { linesFromSaved, linesToSave } from './savedLines';
 import {
   agentAgenda,
   applyActions,
@@ -26,7 +27,9 @@ import {
   parseSummary,
   clearConversation,
   loadConversation,
+  loadLines,
   saveConversation,
+  saveLines,
   VoiceUnavailableError,
   type AppliedChange,
   type BreakdownItem,
@@ -128,12 +131,22 @@ export type Line = {
   /**
    * When it was said, for the clock under the bubble.
    *
-   * Absent on lines restored from a saved conversation: only the words are
-   * stored, so the alternative to no timestamp is a wrong one saying every
-   * line arrived the moment the screen opened.
+   * Absent on lines rebuilt from the words of a saved conversation alone
+   * (when no saved copy of the lines matches them): only the words are
+   * stored there, so the alternative to no timestamp is a wrong one saying
+   * every line arrived the moment the screen opened.
    */
   at?: number;
+  /**
+   * Brought back from an earlier visit. Its cards are shown as they were, but
+   * their buttons are off: the tasks, debts or free hours behind them may
+   * have changed since.
+   */
+  restored?: boolean;
 };
+
+/** How long the thread on screen waits to settle before it is written down. */
+const LINES_SAVE_MS = 800;
 
 export interface VoiceSession {
   state: VoiceState;
@@ -231,6 +244,8 @@ export function useVoiceSession(options: {
   const backgroundedRef = useRef(false);
   /** `historyRef` holds a line still being spoken, not yet saved. */
   const unsavedRef = useRef(false);
+  /** The lines last written to storage, so an unchanged thread is not written again. */
+  const savedLinesRef = useRef<Line[]>([]);
 
   const setPhase = useCallback((next: VoiceState) => {
     stateRef.current = next;
@@ -280,6 +295,28 @@ export function useVoiceSession(options: {
     unsavedRef.current = false;
     void saveConversation(historyRef.current);
   }, []);
+
+  /**
+   * Writes the thread on screen down, cards and all, next to the words.
+   *
+   * Not while a line is still being spoken: the words saved so far are a turn
+   * behind the screen then, and lines stored against them would be thrown
+   * out as out of step. The end of the line comes with a save of its own.
+   */
+  const saveShown = useCallback(() => {
+    if (unsavedRef.current) return;
+    const shown = linesRef.current;
+    if (shown === savedLinesRef.current) return;
+    savedLinesRef.current = shown;
+    void saveLines(linesToSave(shown), historyRef.current);
+  }, []);
+
+  // Once the thread has been still for a moment, rather than on every word
+  // of a reply as it streams in.
+  useEffect(() => {
+    const timer = setTimeout(saveShown, LINES_SAVE_MS);
+    return () => clearTimeout(timer);
+  }, [lines, saveShown]);
 
   /** The user has asked for something new: its additions start a fresh count. */
   const newRequest = useCallback((turn: string) => {
@@ -495,7 +532,19 @@ export function useVoiceSession(options: {
       const earlier = await loadConversation();
       if (cancelled) return;
       historyRef.current = earlier;
-      setLines(earlier.map((m) => ({ id: uuid(), role: m.role, text: m.content })));
+      if (earlier.length === 0) {
+        setLines([]);
+      } else if (linesRef.current.length === 0) {
+        // The thread as it was left, cards included, when the copy saved with
+        // it matches these words; otherwise the words alone, as lines. A
+        // `restart` on the same screen keeps what it already shows instead.
+        const kept = linesFromSaved(await loadLines(earlier));
+        if (cancelled) return;
+        const shown: Line[] =
+          kept && kept.length > 0 ? kept : earlier.map((m) => ({ id: uuid(), role: m.role, text: m.content }));
+        savedLinesRef.current = shown;
+        setLines(shown);
+      }
 
       setPhase('starting');
       try {
@@ -583,8 +632,10 @@ export function useVoiceSession(options: {
       // and nothing to reopen on the way back.
       if (doneRef.current || stateRef.current === 'stopped' || stateRef.current === 'unavailable') return;
       backgroundedRef.current = true;
-      // Whatever was said so far, a reply cut off half way included.
+      // Whatever was said so far, a reply cut off half way included, and the
+      // cards beside it.
       saveUnsaved();
+      saveShown();
       doneRef.current = true;
       const session = sessionRef.current;
       sessionRef.current = null;
@@ -597,8 +648,10 @@ export function useVoiceSession(options: {
       doneRef.current = true;
       appState.remove();
       // The reply being spoken is only saved once it is finished. Leaving in
-      // the middle of it would lose it, so what was heard so far is kept.
+      // the middle of it would lose it, so what was heard so far is kept —
+      // and the thread on screen with it, which may still be waiting to save.
       saveUnsaved();
+      saveShown();
       const session = sessionRef.current;
       sessionRef.current = null;
       void session?.close().catch(() => undefined);
@@ -715,7 +768,7 @@ export function useVoiceSession(options: {
     (lineId: string, iso: string) => {
       const line = linesRef.current.find((l) => l.id === lineId);
       const offer = line?.offer;
-      if (!offer || line?.chosen) return;
+      if (!offer || line?.chosen || line?.restored) return;
       if (new Date(iso).getTime() <= Date.now()) return;
 
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -765,7 +818,7 @@ export function useVoiceSession(options: {
   const chooseCard = useCallback(
     (lineId: string, label: string) => {
       const line = linesRef.current.find((l) => l.id === lineId);
-      if (!line?.cards?.selectable || line.chosenCard) return;
+      if (!line?.cards?.selectable || line.chosenCard || line.restored) return;
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       setLines((prev) => prev.map((l) => (l.id === lineId ? { ...l, chosenCard: label } : l)));
       send(label);
@@ -776,7 +829,7 @@ export function useVoiceSession(options: {
   const checkItem = useCallback(
     (lineId: string, itemId: string) => {
       const line = linesRef.current.find((l) => l.id === lineId);
-      if (!line?.checklist) return;
+      if (!line?.checklist || line.restored) return;
       const item = line.checklist.items.find((i) => i.id === itemId);
       if (!item || item.checked) return;
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -802,7 +855,7 @@ export function useVoiceSession(options: {
   const settleDebt = useCallback(
     (lineId: string, debtId: string) => {
       const line = linesRef.current.find((l) => l.id === lineId);
-      if (!line?.debtSummary) return;
+      if (!line?.debtSummary || line.restored) return;
       const debt = line.debtSummary.debts.find((d) => d.id === debtId);
       if (!debt) return;
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);

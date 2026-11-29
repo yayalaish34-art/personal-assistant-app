@@ -495,9 +495,69 @@ export async function saveConversation(history: TurnMessage[]): Promise<void> {
   }
 }
 
+// The thread as it was on screen, cards included, kept next to the words.
+// Stored apart from them because the two are saved at different moments and
+// serve different readers: the words go to the next session, the lines only
+// to the screen. Each copy of the lines records which conversation it was
+// taken alongside, so a copy that has fallen out of step with the words (a
+// save that failed, a reply cut off before it was written) is not shown over
+// them.
+
+const LINES_KEY = '@pa/voiceLines';
+
+/** Bumped if the shape of a line changes, so an old copy is ignored rather than drawn wrong. */
+const LINES_VERSION = 1;
+
+type StoredLines = {
+  v: number;
+  at: number;
+  /** How many turns the saved conversation had, and the last of them. */
+  turns: number;
+  last: string;
+  lines: unknown[];
+};
+
+/** The conversation as `saveConversation` would store it, reduced to what identifies it. */
+function conversationMark(history: TurnMessage[]) {
+  const trimmed = history.slice(-KEEP_TURNS);
+  return { turns: trimmed.length, last: trimmed[trimmed.length - 1]?.content ?? '' };
+}
+
+/** `history` must be what was last handed to `saveConversation`. */
+export async function saveLines(lines: unknown[], history: TurnMessage[]): Promise<void> {
+  try {
+    await AsyncStorage.setItem(
+      LINES_KEY,
+      JSON.stringify({ v: LINES_VERSION, at: Date.now(), ...conversationMark(history), lines } satisfies StoredLines),
+    );
+  } catch {
+    // Without them the thread comes back as words only, as it used to.
+  }
+}
+
+/**
+ * The lines saved alongside `history` (as `loadConversation` returned it), or
+ * null when there are none, they have gone cold, or they belong to some other
+ * state of the conversation.
+ */
+export async function loadLines(history: TurnMessage[]): Promise<unknown[] | null> {
+  try {
+    const raw = await AsyncStorage.getItem(LINES_KEY);
+    if (!raw) return null;
+    const saved = JSON.parse(raw) as StoredLines;
+    if (saved?.v !== LINES_VERSION || !Array.isArray(saved.lines)) return null;
+    if (typeof saved.at !== 'number' || Date.now() - saved.at > RESUME_WINDOW_MS) return null;
+    const mark = conversationMark(history);
+    if (saved.turns !== mark.turns || saved.last !== mark.last) return null;
+    return saved.lines;
+  } catch {
+    return null;
+  }
+}
+
 export async function clearConversation(): Promise<void> {
   try {
-    await AsyncStorage.removeItem(CONVERSATION_KEY);
+    await Promise.all([AsyncStorage.removeItem(CONVERSATION_KEY), AsyncStorage.removeItem(LINES_KEY)]);
   } catch {
     /* nothing to do */
   }

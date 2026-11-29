@@ -6,7 +6,7 @@ import {
   type GainNode,
 } from 'react-native-audio-api';
 
-import { DeleteGuard, isClearYes } from './deleteGuard';
+import { DeleteGuard } from './deleteGuard';
 import { isLikelyNoise, mayRunOnNoise } from './noiseFilter';
 import type { LiveTicket } from './voice';
 
@@ -618,29 +618,15 @@ export class LiveSession {
     });
 
     // Every change now waits on the approval card (useVoiceSession), so the
-    // old bulk-delete hold would only ask twice. What is left to guard here is
-    // the yes itself: she may only approve the card for the user when the
-    // user's own words, as this phone heard them, were a clear yes.
-    const heardYes = isClearYes(this.lastWords);
+    // old bulk-delete hold would only ask twice. Whether a spoken answer was
+    // a yes is decided there too, from the user's own words once they have
+    // all been heard — here her call often arrived before the transcript did,
+    // and a real "I approve" was refused.
 
     for (const call of calls) {
       if (this.cancelled.has(call.id)) continue;
       if (noise && !mayRunOnNoise(call.name)) {
         responses.push({ id: call.id, name: call.name, response: { result: unclear } });
-        continue;
-      }
-      if (call.name === 'confirm_changes' && call.args?.approve === true && !heardYes) {
-        responses.push({
-          id: call.id,
-          name: call.name,
-          response: {
-            result: JSON.stringify({
-              ok: false,
-              error: 'Not approved: the user did not clearly say yes. Nothing was saved.',
-              instruction: 'Ask them to tap Approve or to say yes.',
-            }),
-          },
-        });
         continue;
       }
       let result: string;

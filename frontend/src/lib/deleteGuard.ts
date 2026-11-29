@@ -67,6 +67,12 @@ export function isClearYes(words: string): boolean {
   return AGREE.test(w) && !NO.test(w);
 }
 
+/** A refusal with no agreement mixed in: "לא", "עזבי", "בטלי". */
+export function isClearNo(words: string): boolean {
+  const w = words.trim();
+  return NO.test(w) && !AGREE.test(w);
+}
+
 type Call = { name: string; args?: Record<string, unknown> };
 
 export type Screened<T> =

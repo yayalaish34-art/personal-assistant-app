@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { describeChange, heldResult, WRITE_TOOLS } from '../../frontend/src/lib/pendingChanges';
-import { isClearYes } from '../../frontend/src/lib/deleteGuard';
+import { isClearNo, isClearYes } from '../../frontend/src/lib/deleteGuard';
 
 // Nothing she decides is written before the user approves it. These pin down
 // that the approval card says what will actually happen, from the change
@@ -26,6 +26,19 @@ describe('the approval card', () => {
     expect(item.title).toBe('אימון');
     expect(item.detail).toContain('08:00');
     expect(item.detail).toContain('09:00');
+  });
+
+  it('shows the day and time of the event a deletion removes', () => {
+    const item = describeChange(
+      { tool: 'delete_event', arguments: { id: 'e1', matchTitle: 'פגישה' } },
+      'k3',
+      t,
+      'he-IL',
+      { e1: { title: 'פגישת צוות', startsAt: '2026-12-01T09:30:00+02:00', endsAt: '2026-12-01T10:30:00+02:00' } },
+    )!;
+    expect(item.title).toBe('פגישת צוות');
+    expect(item.detail).toContain('09:30');
+    expect(item.detail).toContain('10:30');
   });
 
   it('names a deletion by the entry it removes', () => {
@@ -68,6 +81,12 @@ describe('a spoken yes', () => {
     for (const said of ['כן', 'כן, תאשרי', 'אני מאשר', 'מאשרת', 'סבבה', 'יאללה תשמרי', 'טוב, קדימה', 'ok go ahead']) {
       expect(isClearYes(said)).toBe(true);
     }
+  });
+
+  it('reads a plain no as a no', () => {
+    expect(isClearNo('לא')).toBe(true);
+    expect(isClearNo('עזבי, בטלי')).toBe(true);
+    expect(isClearNo('אני מאשר')).toBe(false);
   });
 
   it('counts only when there is no "no" in it', () => {

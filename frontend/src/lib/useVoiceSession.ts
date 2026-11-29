@@ -2,14 +2,15 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState } from 'react-native';
 import * as Haptics from 'expo-haptics';
 
-import { uuid } from './api';
+import { api, uuid } from './api';
+import { isClearNo, isClearYes } from './deleteGuard';
 import { LiveSession } from './geminiLive';
 import { t, locale, getVoiceLanguage } from './i18n';
 import { requestLocationPermission, startLocationTracking, stopLocationTracking } from './location';
 import { isLikelyNoise } from './noiseFilter';
 import { requestMicrophone } from './permissions';
 import { linesFromSaved, linesToSave } from './savedLines';
-import { describeChange, heldResult, WRITE_TOOLS, type PendingItem } from './pendingChanges';
+import { describeChange, heldResult, WRITE_TOOLS, type KnownEntry, type PendingItem } from './pendingChanges';
 import {
   agentAgenda,
   applyActions,
@@ -164,6 +165,9 @@ export interface ApprovalData {
   status: 'waiting' | 'approved' | 'cancelled';
 }
 
+/** How long a spoken answer has to stop growing before the app reads it. */
+const ANSWER_SETTLE_MS = 900;
+
 /** How long after the last tap on the screen the mic listens again. */
 const SCREEN_BUSY_MS = 4_000;
 
@@ -284,7 +288,14 @@ export function useVoiceSession(options: {
   /** `hush`, for the handlers above where it is declared. */
   const hushRef = useRef<() => void>(() => undefined);
   /** Puts changes on the approval card; set further down, used by `runTool`. */
-  const holdRef = useRef<(writes: VoiceAction[]) => void>(() => undefined);
+  const holdRef = useRef<(writes: VoiceAction[]) => Promise<void>>(async () => undefined);
+  /** When each spoken utterance was first heard, to tell an answer from what came before the card. */
+  const heardAtRef = useRef(new Map<string, number>());
+  const answerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** The last card approved or cancelled by voice, so her own confirm_changes after it is not "nothing waiting". */
+  const lastVoiceAnswerRef = useRef<{ at: number; result: string } | null>(null);
+  /** Reads a spoken answer to the waiting card; set further down. */
+  const voiceAnswerRef = useRef<(key: string, text: string) => void>(() => undefined);
   /** A spoken yes or no to the waiting card; set further down. */
   const confirmByVoiceRef = useRef<(approve: boolean) => Promise<string>>(async () =>
     JSON.stringify({ ok: false, error: 'Nothing is waiting for approval.' }),
@@ -532,7 +543,7 @@ export function useVoiceSession(options: {
       const writes = actions.filter((a) => WRITE_TOOLS.has(a.tool));
       await present(actions.filter((a) => !WRITE_TOOLS.has(a.tool)));
       if (writes.length === 0) return result;
-      holdRef.current(writes);
+      await holdRef.current(writes);
       return heldResult(result);
     },
     [present, setPhase],
@@ -658,6 +669,7 @@ export function useVoiceSession(options: {
               if (!liveLinesRef.current.has(`u${runId}:${n}`) && isLikelyNoise(text, getVoiceLanguage())) return;
               newRequest(`u${runId}:${n}`);
               spoken('user', `u${runId}:${n}`, text, false);
+              voiceAnswerRef.current(`u${runId}:${n}`, text);
             },
             onAgentText: (n, text, phase) => {
               if (!doneRef.current) spoken('assistant', `a${runId}:${n}`, text, phase !== 'open');
@@ -1051,10 +1063,23 @@ export function useVoiceSession(options: {
   );
 
   /** Changes from one request gather on one card, ticked, waiting. */
-  holdRef.current = (writes: VoiceAction[]) => {
+  holdRef.current = async (writes: VoiceAction[]) => {
     const tag = locale();
+    // The entries these changes touch, as the phone holds them, so a deletion
+    // or a move shows the day and time of what it is about to change — not
+    // only the name she gave it.
+    const known: Record<string, KnownEntry> = {};
+    if (writes.some((w) => typeof w.arguments?.id === 'string')) {
+      try {
+        const [{ events }, { tasks }] = await Promise.all([api.listEvents(), api.listTasks()]);
+        for (const e of events) known[e.id] = { title: e.title, startsAt: e.startsAt, endsAt: e.endsAt };
+        for (const k of tasks) known[k.id] = { title: k.title, startsAt: k.dueAt };
+      } catch {
+        /* the names alone, then */
+      }
+    }
     const items = writes
-      .map((a) => describeChange(a, uuid(), t, tag))
+      .map((a) => describeChange(a, uuid(), t, tag, known))
       .filter((i): i is PendingItem => i !== null);
     if (items.length === 0) return;
     const turn = breakdownRef.current.turn;
@@ -1163,25 +1188,90 @@ export function useVoiceSession(options: {
     [setApproval],
   );
 
+  /** The newest card still waiting, whichever request it came from. */
+  const waitingCard = () =>
+    [...linesRef.current].reverse().find((l) => l.approval?.status === 'waiting' && !l.restored);
+
+  /** What the user said last, as far as it has been heard. */
+  const lastUserWords = () => {
+    const h = historyRef.current;
+    for (let i = h.length - 1; i >= 0; i--) if (h[i]!.role === 'user') return h[i]!.content;
+    return '';
+  };
+
+  const answerText = (done: { saved: string[]; skipped: string[] } | null, approved: boolean) =>
+    approved
+      ? JSON.stringify({
+          ok: true,
+          saved: done?.saved ?? [],
+          ...(done && done.skipped.length > 0 ? { leftOut: done.skipped } : {}),
+          instruction: 'It is saved now. Confirm in a few words what was saved.',
+        })
+      : JSON.stringify({
+          ok: true,
+          cancelled: true,
+          instruction: 'Nothing was saved. Ask briefly what to change.',
+        });
+
+  /**
+   * The user's spoken answer to the card, read by the app itself.
+   *
+   * Leaving it to her meant her confirm_changes often arrived before the
+   * words had been written down, and "I approve" was refused until the user
+   * fought with her. So while a card waits, any short answer that agrees —
+   * "כן", "אני מאשר", "סבבה", "תשמרי" — saves it, and a plain no cancels it,
+   * once the transcript has settled. Only an answer begun after the card
+   * appeared counts, and a long sentence with a yes inside ("yes, but move
+   * the second one") is a new request, not an answer.
+   */
+  voiceAnswerRef.current = (key: string, text: string) => {
+    if (!heardAtRef.current.has(key)) heardAtRef.current.set(key, Date.now());
+    if (answerTimerRef.current) clearTimeout(answerTimerRef.current);
+    answerTimerRef.current = setTimeout(() => {
+      answerTimerRef.current = null;
+      if (doneRef.current) return;
+      const card = waitingCard();
+      const startedAt = heardAtRef.current.get(key) ?? Date.now();
+      if (!card || (card.at ?? 0) > startedAt) return;
+      if (text.trim().split(/\s+/).length > 6) return;
+      const yes = isClearYes(text);
+      const no = !yes && isClearNo(text);
+      if (!yes && !no) return;
+      void (async () => {
+        const done = yes ? await approveLine(card.id) : cancelLine(card.id) ? null : undefined;
+        if (done === undefined || (yes && !done)) return;
+        const result = answerText(done ?? null, yes);
+        lastVoiceAnswerRef.current = { at: Date.now(), result };
+        sessionRef.current?.sendContext(
+          yes
+            ? `[APP] The user agreed out loud and the app saved it: ${(done?.saved ?? []).join('; ')}. Confirm in a few words. Do not call confirm_changes.`
+            : '[APP] The user said no out loud; nothing was saved. Ask briefly what to change. Do not call confirm_changes.',
+        );
+      })();
+    }, ANSWER_SETTLE_MS);
+  };
+
   confirmByVoiceRef.current = async (approve: boolean) => {
-    // The newest card still waiting, whichever request it came from.
-    const waiting = [...linesRef.current].reverse().find((l) => l.approval?.status === 'waiting' && !l.restored);
-    if (!waiting) return JSON.stringify({ ok: false, error: 'Nothing is waiting for approval.' });
+    // Her call can come before the user's words have been heard in full:
+    // give the app's own reading of them a moment to land first.
+    await new Promise((r) => setTimeout(r, ANSWER_SETTLE_MS + 300));
+    const recent = lastVoiceAnswerRef.current;
+    if (recent && Date.now() - recent.at < 20_000) return recent.result;
+    const card = waitingCard();
+    if (!card) return JSON.stringify({ ok: false, error: 'Nothing is waiting for approval.' });
     if (!approve) {
-      cancelLine(waiting.id);
+      cancelLine(card.id);
+      return answerText(null, false);
+    }
+    // She may only approve on the user's behalf when what the user said agrees.
+    if (!isClearYes(lastUserWords())) {
       return JSON.stringify({
-        ok: true,
-        cancelled: true,
-        instruction: 'Nothing was saved. Ask briefly what to change.',
+        ok: false,
+        error: 'Not saved: what the user said was not an agreement.',
+        instruction: 'Wait for their answer, or tell them they can tap Approve. Never ask them to say a particular word.',
       });
     }
-    const done = await approveLine(waiting.id);
-    return JSON.stringify({
-      ok: true,
-      saved: done?.saved ?? [],
-      ...(done && done.skipped.length > 0 ? { leftOut: done.skipped } : {}),
-      instruction: 'Now it is saved. Confirm in a few words what was saved.',
-    });
+    return answerText(await approveLine(card.id), true);
   };
 
   /** Puts back what this card deleted, and the card back to before. */

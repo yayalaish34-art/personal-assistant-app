@@ -76,14 +76,34 @@ export function whenLabel(iso: unknown, tag: string): string {
   }
 }
 
+/** An existing entry as the device holds it, for showing which one a change touches. */
+export interface KnownEntry {
+  title: string;
+  /** Events: when it starts and ends. Tasks: when it is due. */
+  startsAt?: string | null;
+  endsAt?: string | null;
+}
+
+/** "Tue 1 Dec, 10:00–11:00" for an existing entry, or '' when it has no time. */
+function knownWhen(k: KnownEntry | undefined, tag: string): string {
+  if (!k?.startsAt) return '';
+  const start = whenLabel(k.startsAt, tag);
+  const end = timeLabel(k.endsAt, tag);
+  return end ? `${start}–${end}` : start;
+}
+
 /** One change as the card shows it, or null for a tool that changes nothing. */
 export function describeChange(
   action: PendingAction,
   key: string,
   t: Words,
   tag: string,
+  /** The entries it may touch, by id: a deletion shows the day and time of what goes. */
+  known: Record<string, KnownEntry> = {},
 ): PendingItem | null {
   const a = action.arguments ?? {};
+  const existing = typeof a.id === 'string' ? known[a.id] : undefined;
+  const was = knownWhen(existing, tag);
   const name = str(a.title) || str(a.matchTitle) || str(a.name) || str(a.description) || str(a.person);
   const base = { key, action, title: name || '—' };
   switch (action.tool) {
@@ -99,30 +119,50 @@ export function describeChange(
       const renamed = str(a.title) && str(a.title) !== str(a.matchTitle) ? str(a.title) : '';
       return {
         ...base,
-        title: str(a.matchTitle) || name,
+        title: existing?.title || str(a.matchTitle) || name,
         section: 'calendar',
         verb: t('pending.changeEvent'),
-        detail: [renamed && `→ ${renamed}`, moved && `→ ${moved}`].filter(Boolean).join(' ') || undefined,
+        // From what it is now to what it becomes.
+        detail:
+          [was, renamed && `→ ${renamed}`, moved && `→ ${moved}`].filter(Boolean).join(' ') || undefined,
       };
     }
     case 'delete_event':
-      return { ...base, title: str(a.matchTitle) || name, section: 'calendar', verb: t('pending.deleteEvent') };
+      return {
+        ...base,
+        title: existing?.title || str(a.matchTitle) || name,
+        section: 'calendar',
+        verb: t('pending.deleteEvent'),
+        detail: was || undefined,
+      };
     case 'create_task':
       return { ...base, section: 'tasks', verb: t('pending.newTask'), detail: whenLabel(a.dueAt, tag) || undefined };
     case 'update_task': {
       const moved = a.dueAt === null ? t('pending.noDate') : whenLabel(a.dueAt, tag);
       return {
         ...base,
-        title: str(a.matchTitle) || name,
+        title: existing?.title || str(a.matchTitle) || name,
         section: 'tasks',
         verb: t('pending.changeTask'),
-        detail: moved ? `→ ${moved}` : undefined,
+        detail: [was, moved && `→ ${moved}`].filter(Boolean).join(' ') || undefined,
       };
     }
     case 'complete_task':
-      return { ...base, title: str(a.matchTitle) || name, section: 'tasks', verb: t('pending.completeTask') };
+      return {
+        ...base,
+        title: existing?.title || str(a.matchTitle) || name,
+        section: 'tasks',
+        verb: t('pending.completeTask'),
+        detail: was || undefined,
+      };
     case 'delete_task':
-      return { ...base, title: str(a.matchTitle) || name, section: 'tasks', verb: t('pending.deleteTask') };
+      return {
+        ...base,
+        title: existing?.title || str(a.matchTitle) || name,
+        section: 'tasks',
+        verb: t('pending.deleteTask'),
+        detail: was || undefined,
+      };
     case 'add_shopping_item':
       return { ...base, section: 'shopping', verb: t('pending.addShopping'), detail: str(a.quantity) || undefined };
     case 'check_shopping_item':

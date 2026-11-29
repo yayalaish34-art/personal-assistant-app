@@ -407,6 +407,9 @@ export const he: Dict = {
     'נגמרו הקרדיטים בחשבון שלי, אז אני לא יכולה לשמוע או לענות כרגע. תטענו אותו ואני חוזרת מיד.',
   'voice.busy': 'יותר מדי בקשות כרגע. נסו שוב בעוד דקה.',
   'voice.confirmDelete': 'למחוק את: {{items}}?',
+  'voice.pickToDelete': 'סמנו מה למחוק',
+  'voice.deleteSelected': 'מחיקה ({{count}})',
+  'voice.deletedCount': 'נמחקו {{count}}. אפשר לבטל למטה.',
   'voice.notConfigured':
     'עוד לא הוגדרתי בשרת — מפתח ה-API חסר או נדחה. ברגע שזה יסודר אני חוזרת.',
   'voice.drawing': 'מציירת…',

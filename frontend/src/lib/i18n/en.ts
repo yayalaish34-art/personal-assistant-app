@@ -418,6 +418,9 @@ export const en = {
     'My account has run out of credits, so I can’t hear or answer right now. Top it up and I’ll be right back.',
   'voice.busy': 'Too many requests just now. Try again in a minute.',
   'voice.confirmDelete': 'Delete: {{items}}?',
+  'voice.pickToDelete': 'Tick what to delete',
+  'voice.deleteSelected': 'Delete ({{count}})',
+  'voice.deletedCount': 'Deleted {{count}}. Undo is below.',
   'voice.notConfigured':
     'I’m not set up on the server yet — my API key is missing or rejected. Once that’s fixed I’ll be right back.',
   'voice.drawing': 'Drawing…',

@@ -18,6 +18,8 @@ import {
   parseCards,
   parseOffer,
   parseChecklist,
+  parseDeletePicker,
+  DELETE_TOOL,
   parseConfirmation,
   parseBudget,
   parseTimeline,
@@ -35,6 +37,7 @@ import {
   type BreakdownItem,
   type CardSet,
   type ChecklistData,
+  type DeletePickerData,
   type ConfirmationData,
   type BudgetData,
   type TimelineData,
@@ -83,7 +86,7 @@ const DISPLAY_TOOLS = new Set([
   'create_image', 'offer_times', 'present_cards',
   'present_checklist', 'present_confirmation', 'present_budget',
   'present_timeline', 'present_actions', 'present_debt',
-  'present_weather', 'present_summary',
+  'present_weather', 'present_summary', 'present_delete_picker',
 ]);
 
 export type VoiceState =
@@ -112,6 +115,7 @@ export type Line = {
   chosenCard?: string;
   /** Interactive checklist (tasks / shopping). */
   checklist?: ChecklistData;
+  deletePicker?: DeletePickerData;
   /** Confirmation of a just-completed action. */
   confirmation?: ConfirmationData;
   /** Budget progress bars. */
@@ -165,7 +169,14 @@ export interface VoiceSession {
   /** Pick one of the presented cards. */
   chooseCard: (lineId: string, label: string) => void;
   /** Tap a checklist item to check it off. */
+  /** Tick a checklist row, or untick one ticked here (puts it back). */
   checkItem: (lineId: string, itemId: string) => void;
+  /** Tick or untick a row on a delete list. Nothing is deleted yet. */
+  toggleDeletePick: (lineId: string, itemId: string) => void;
+  /** Deletes the ticked rows of a delete list. */
+  deletePicked: (lineId: string) => void;
+  /** Stops her speaking: any touch on the screen means the user is busy with it. */
+  hush: () => void;
   /** Settle a debt from a debt card. */
   settleDebt: (lineId: string, debtId: string) => void;
   undoLast: () => void;
@@ -246,6 +257,8 @@ export function useVoiceSession(options: {
   const unsavedRef = useRef(false);
   /** Permission requests in flight: their dialogs are not the app leaving. */
   const promptingRef = useRef(0);
+  /** `hush`, for the handlers above where it is declared. */
+  const hushRef = useRef<() => void>(() => undefined);
   /** The lines last written to storage, so an unchanged thread is not written again. */
   const savedLinesRef = useRef<Line[]>([]);
 
@@ -420,6 +433,7 @@ export function useVoiceSession(options: {
         offer: pick('offer_times', parseOffer),
         cards: pick('present_cards', parseCards),
         checklist: pick('present_checklist', parseChecklist),
+        deletePicker: pick('present_delete_picker', parseDeletePicker),
         confirmation: pick('present_confirmation', parseConfirmation),
         budget: pick('present_budget', parseBudget),
         timeline: pick('present_timeline', parseTimeline),
@@ -707,6 +721,7 @@ export function useVoiceSession(options: {
     if (stateRef.current !== 'speaking') return;
     sessionRef.current?.hush();
   }, []);
+  hushRef.current = hush;
 
   const toggle = useCallback(() => {
     if (stateRef.current === 'speaking') hush();
@@ -854,30 +869,110 @@ export function useVoiceSession(options: {
     [send],
   );
 
+  /**
+   * A tick made on this screen can be taken back: a second tap puts the task
+   * back to open, or the item back on the list. It used to be one-way — tick
+   * the wrong row and there was no undoing it from here.
+   */
+  const ticksRef = useRef(new Map<string, AppliedChange[]>());
   const checkItem = useCallback(
     (lineId: string, itemId: string) => {
+      hushRef.current();
       const line = linesRef.current.find((l) => l.id === lineId);
       if (!line?.checklist || line.restored) return;
       const item = line.checklist.items.find((i) => i.id === itemId);
-      if (!item || item.checked) return;
+      if (!item) return;
+      const key = `${lineId}:${itemId}`;
+      const setChecked = (checked: boolean) =>
+        setLines((prev) =>
+          prev.map((l) =>
+            l.id === lineId && l.checklist
+              ? {
+                  ...l,
+                  checklist: {
+                    ...l.checklist,
+                    items: l.checklist.items.map((i) => (i.id === itemId ? { ...i, checked } : i)),
+                  },
+                }
+              : l,
+          ),
+        );
+
+      if (item.checked) {
+        // Only a tick made here: one that came already done has nothing to undo.
+        const made = ticksRef.current.get(key);
+        if (!made) return;
+        ticksRef.current.delete(key);
+        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+        setChecked(false);
+        void Promise.all(made.map((c) => c.undo().catch(() => undefined))).then(() => {
+          onChangedRef.current?.();
+        });
+        return;
+      }
+
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      setLines((prev) =>
-        prev.map((l) =>
-          l.id === lineId
-            ? {
-                ...l,
-                checklist: {
-                  ...l.checklist!,
-                  items: l.checklist!.items.map((i) => (i.id === itemId ? { ...i, checked: true } : i)),
-                },
-              }
-            : l,
-        ),
-      );
+      setChecked(true);
       const tool = line.checklist.kind === 'tasks' ? 'complete_task' : 'check_shopping_item';
-      void applyActions([{ tool, arguments: { id: itemId, matchTitle: item.label } }]).then(changed);
+      void applyActions([{ tool, arguments: { id: itemId, matchTitle: item.label } }]).then((applied) => {
+        ticksRef.current.set(key, applied);
+        changed(applied);
+      });
     },
     [changed],
+  );
+
+  const setPicker = useCallback(
+    (lineId: string, next: (p: DeletePickerData) => DeletePickerData) =>
+      setLines((prev) =>
+        prev.map((l) => (l.id === lineId && l.deletePicker ? { ...l, deletePicker: next(l.deletePicker) } : l)),
+      ),
+    [],
+  );
+
+  const toggleDeletePick = useCallback(
+    (lineId: string, itemId: string) => {
+      hushRef.current();
+      const line = linesRef.current.find((l) => l.id === lineId);
+      const picker = line?.deletePicker;
+      if (!picker || line.restored || picker.deleted) return;
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      setPicker(lineId, (p) => ({
+        ...p,
+        selected: p.selected.includes(itemId)
+          ? p.selected.filter((id) => id !== itemId)
+          : [...p.selected, itemId],
+      }));
+    },
+    [setPicker],
+  );
+
+  /**
+   * The user's own tap on Delete, with the rows they ticked in front of them:
+   * that is the yes, so this deletes straight away rather than going back to
+   * her to be asked again. Undo stays on offer, as for any deletion.
+   */
+  const deletePicked = useCallback(
+    (lineId: string) => {
+      hushRef.current();
+      const line = linesRef.current.find((l) => l.id === lineId);
+      const picker = line?.deletePicker;
+      if (!picker || line.restored || picker.deleted || picker.selected.length === 0) return;
+      const chosen = picker.items.filter((i) => picker.selected.includes(i.id));
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      setPicker(lineId, (p) => ({ ...p, deleted: chosen.map((i) => i.id), selected: [] }));
+      const tool = DELETE_TOOL[picker.kind];
+      void applyActions(
+        chosen.map((i) => ({ tool, arguments: { id: i.id, matchTitle: i.label } })),
+      ).then((applied) => {
+        changed(applied);
+        // She is told in the app's words, so her next sentence matches what happened.
+        sessionRef.current?.sendContext(
+          `[APP] The user deleted on screen: ${chosen.map((i) => i.label).join(', ')}. Confirm in a few words; do not delete anything yourself.`,
+        );
+      });
+    },
+    [changed, setPicker],
   );
 
   const settleDebt = useCallback(
@@ -927,6 +1022,9 @@ export function useVoiceSession(options: {
     chooseTime,
     chooseCard,
     checkItem,
+    toggleDeletePick,
+    deletePicked,
+    hush,
     settleDebt,
     undoLast,
     startOver,

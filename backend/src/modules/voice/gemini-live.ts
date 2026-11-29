@@ -73,6 +73,8 @@ export const LIVE_RULES: string[] = [
   '- Weather, travel times, free time and money figures come only from a tool',
   '  you called in this turn. Asked about the weather, call check_weather first,',
   '  every time — never say a forecast from memory.',
+  '- "I want to delete…" without naming exactly what: call present_delete_picker',
+  '  at once (tasks unless they said otherwise). Never ask "which ones?" in words.',
   '- Deleting more than two entries in one request: do not ask first — call the',
   '  deletions. The app holds them, shows the user the list and tells you to',
   '  ask; ask once, then call exactly those again only after a clear yes.',

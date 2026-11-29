@@ -454,6 +454,94 @@ export async function findImpossibleLeg(
   return null;
 }
 
+/** "2026-11-24" for an instant, in the user's zone; UTC when the zone is bad. */
+function localDay(instant: number, timeZone: string): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone }).format(new Date(instant));
+  } catch {
+    return new Date(instant).toISOString().slice(0, 10);
+  }
+}
+
+/**
+ * The journeys into and out of a meeting that is going ahead: from the last
+ * placed event before it that day, and to the first placed one after it.
+ *
+ * findImpossibleLeg only speaks up when a journey cannot be made, so a booking
+ * that fits went through in silence — and "Haifa is an hour and twenty from
+ * Azrieli, you'll have forty minutes spare" is exactly what the person wanted
+ * to hear. This is the same arithmetic, said out loud.
+ *
+ * At most two driving times are asked for, one per side, each behind the
+ * budget and the week-long route cache. When Google is off or says nothing,
+ * the straight-line floor stands in and is marked as such, so whoever says it
+ * can say "about".
+ */
+export async function findTravelLegs(
+  proposal: TravelEvent,
+  others: TravelEvent[],
+  timeZone: string,
+  resolve: (place: string) => Promise<Point | null> = geocode,
+  drive: (from: Point, to: Point) => Promise<number | null> = (a, b) => drivingMinutes(a, b),
+): Promise<TravelLeg[]> {
+  const place = proposal.location?.trim();
+  if (!place) return [];
+  const startsAt = new Date(proposal.startsAt).getTime();
+  if (Number.isNaN(startsAt)) return [];
+  const rawEnd = proposal.endsAt ? new Date(proposal.endsAt).getTime() : NaN;
+  const endsAt = Number.isNaN(rawEnd) || rawEnd <= startsAt ? startsAt + 60 * 60_000 : rawEnd;
+  const self: Stop = { title: proposal.title, place, point: eventPoint(proposal), startsAt, endsAt };
+  const day = localDay(startsAt, timeZone);
+
+  // Overlapping neighbours are left out: that is the clash check's business,
+  // and a journey into a meeting you are still sitting in has no length.
+  let before: Stop | null = null;
+  let after: Stop | null = null;
+  for (const e of others) {
+    const p = e.location?.trim();
+    if (!p) continue;
+    const s = new Date(e.startsAt).getTime();
+    if (Number.isNaN(s)) continue;
+    const r = e.endsAt ? new Date(e.endsAt).getTime() : NaN;
+    const en = Number.isNaN(r) || r <= s ? s + 60 * 60_000 : r;
+    const stop: Stop = { title: e.title, place: p, point: eventPoint(e), startsAt: s, endsAt: en };
+    if (en <= startsAt && localDay(s, timeZone) === day) {
+      if (!before || en > before.endsAt) before = stop;
+    } else if (s >= endsAt && localDay(s, timeZone) === day) {
+      if (!after || s < after.startsAt) after = stop;
+    }
+  }
+
+  const pairs: [Stop, Stop][] = [];
+  if (before) pairs.push([before, self]);
+  if (after) pairs.push([self, after]);
+
+  const legs: TravelLeg[] = [];
+  for (const [from, to] of pairs) {
+    if (from.place.toLowerCase() === to.place.toLowerCase()) continue;
+    const [a, b] = await Promise.all([
+      from.point ?? resolve(from.place),
+      to.point ?? resolve(to.place),
+    ]);
+    if (!a || !b) continue; // an unknown name gives no journey worth quoting
+    const km = distanceKm(a, b);
+    const floor = travelMinutes(km);
+    if (floor === 0) continue; // two names for the same building
+    const real = await drive(a, b);
+    legs.push({
+      fromTitle: from.title,
+      fromPlace: from.place,
+      toTitle: to.title,
+      toPlace: to.place,
+      availableMinutes: Math.round((to.startsAt - from.endsAt) / 60_000),
+      neededMinutes: real ?? floor,
+      distanceKm: Math.round(km),
+      basis: real === null ? 'floor' : 'route',
+    });
+  }
+  return legs;
+}
+
 // ── Nearby places via the local OSM snapshot ────────────────────────────────
 //
 // We used to ask the public Overpass API at voice-turn time. In practice the

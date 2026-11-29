@@ -341,7 +341,7 @@ export const en = {
   'form.taskPlaceholder': 'Finish landing page design',
   'form.eventPlaceholder': 'Meeting with client',
   'form.description': 'Description',
-  'form.descriptionPlaceholder': 'Design the new landing page for the product launch.',
+  'form.descriptionPlaceholder': 'More details (optional)',
   'form.startDate': 'Start Date & time',
   'form.dueDate': 'Due Date & time',
   'form.priority': 'Priority',
@@ -397,6 +397,8 @@ export const en = {
   'voice.hiccup': 'Sorry — I lost that one. Say it again?',
   'voice.noCredits':
     'My account has run out of credits, so I can’t hear or answer right now. Top it up and I’ll be right back.',
+  'voice.busy': 'Too many requests just now. Try again in a minute.',
+  'voice.confirmDelete': 'Delete: {{items}}?',
   'voice.notConfigured':
     'I’m not set up on the server yet — my API key is missing or rejected. Once that’s fixed I’ll be right back.',
   'voice.drawing': 'Drawing…',
@@ -481,6 +483,10 @@ export const en = {
   'form.endTime': 'End time',
   'form.badEndTime': 'Check the times',
   'form.badEndTimeBody': 'The end time has to be after the start time.',
+  'form.saveChanges': 'Save changes',
+  'form.overlapTitle': 'That time is taken',
+  'form.overlapBody': 'Already at that time: {{titles}}. Save anyway?',
+  'form.saveAnyway': 'Save anyway',
   'notify.taskTitle': '{{title}}',
   'notify.taskBody': 'A quick nudge — this one was for today.',
   'notify.taskBodyLead': 'Starts in {{minutes}} min — want to begin?',

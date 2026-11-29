@@ -360,6 +360,7 @@ export default function AssistantScreen() {
   const {
     state, lines, level, error, undoable,
     toggle, send, chooseTime, chooseCard, checkItem, settleDebt, undoLast, startOver, restart, end,
+    setTyping,
   } =
     useVoiceSession({ userName: name || undefined });
   const [draft, setDraft] = useState('');
@@ -373,6 +374,13 @@ export default function AssistantScreen() {
    */
   const [focused, setFocused] = useState(false);
   const typing = Platform.OS === 'ios' ? keyboardLift > 0 : focused;
+  // The mic stops sending while the text box is in use or holds a draft. A
+  // phone held to type hears the room, and that was taken for the user
+  // talking — a second request arriving while the first was being typed.
+  const composing = focused || draft.trim().length > 0;
+  useEffect(() => {
+    setTyping(composing);
+  }, [composing, setTyping]);
 
   const submitDraft = () => {
     const text = draft.trim();
@@ -624,19 +632,22 @@ export default function AssistantScreen() {
             <View style={[styles.offerStack, line.text ? styles.offerStackSpaced : null]}>
               {offer.options.map((iso, i) => {
                 const taken = line.chosen === iso;
-                const spent = Boolean(line.chosen) && !taken;
+                // An offer from an earlier visit is a record, not a choice:
+                // the hours it lists may have been taken since.
+                const closed = Boolean(line.chosen) || Boolean(line.restored);
+                const spent = closed && !taken;
                 return (
                   <Entrance key={iso} delay={140 + i * 45} from={12}>
                     <Pressable
                       onPress={() => chooseTime(line.id, iso)}
-                      disabled={Boolean(line.chosen)}
+                      disabled={closed}
                       style={({ pressed }) => [
                         styles.offerRow,
                         spent && styles.offerRowSpent,
                         pressed && styles.offerRowPressed,
                       ]}
                       accessibilityRole="button"
-                      accessibilityState={{ selected: taken, disabled: Boolean(line.chosen) }}
+                      accessibilityState={{ selected: taken, disabled: closed }}
                       accessibilityLabel={`${offer.title} — ${clockRange(iso, offer.durationMinutes)}, ${whenLabel(iso)}`}
                     >
                       {taken ? <PopIn from={0.9} style={[StyleSheet.absoluteFill, styles.offerTakenFill]} /> : null}
@@ -671,7 +682,9 @@ export default function AssistantScreen() {
               {line.cards!.items.map((card, i) => {
                 const taken = line.chosenCard === card.label;
                 const spent = Boolean(line.chosenCard) && !taken;
-                const selectable = line.cards!.selectable;
+                // Picking from a set shown on an earlier visit would answer a
+                // question she is no longer asking; it comes back to read.
+                const selectable = line.cards!.selectable && !line.restored;
                 return (
                   <Entrance key={card.label} delay={140 + i * 55} from={12}>
                     <Pressable
@@ -717,13 +730,16 @@ export default function AssistantScreen() {
                 <Entrance key={item.id} delay={140 + i * 40} from={12}>
                   <Pressable
                     onPress={() => !item.checked && checkItem(line.id, item.id)}
-                    disabled={item.checked}
+                    // From an earlier visit the ticks are as they were then;
+                    // the list itself may have moved on, so it is not tapped
+                    // from here.
+                    disabled={item.checked || line.restored}
                     style={({ pressed }) => [
                       styles.checkRow,
                       pressed && !item.checked && styles.offerRowPressed,
                     ]}
                     accessibilityRole="checkbox"
-                    accessibilityState={{ checked: item.checked }}
+                    accessibilityState={{ checked: item.checked, disabled: item.checked || line.restored }}
                     accessibilityLabel={item.label}
                   >
                     <View style={[styles.checkBox, item.checked && styles.checkBoxDone]}>
@@ -781,7 +797,9 @@ export default function AssistantScreen() {
                       <View style={styles.budgetHeader}>
                         <Text style={[styles.budgetCat, start]} numberOfLines={1}>{cat.name}</Text>
                         <Text style={[styles.budgetAmounts, over && styles.budgetOver]}>
-                          {Math.round(cat.spent)} / {Math.round(cat.limit)}
+                          {/* In words and in the user's currency, as Finance says it,
+                              rather than two bare numbers and a slash. */}
+                          {t('fin.budgetOf', { spent: money(cat.spent), limit: money(cat.limit) })}
                         </Text>
                       </View>
                       <View style={styles.budgetTrack}>
@@ -841,14 +859,19 @@ export default function AssistantScreen() {
                         </Text>
                       </View>
                     </View>
-                    <Pressable
-                      onPress={() => settleDebt(line.id, debt.id)}
-                      style={({ pressed }) => [styles.debtSettle, pressed && styles.offerRowPressed]}
-                      accessibilityRole="button"
-                      accessibilityLabel={`Settle ${debt.person}`}
-                    >
-                      <CheckCheck color={VOICE.accent} size={16} strokeWidth={2.2} />
-                    </Pressable>
+                    {/* No settling from an earlier visit's card: the debt may
+                        already be settled or changed, and money is the last
+                        thing to act on from a stale picture. */}
+                    {line.restored ? null : (
+                      <Pressable
+                        onPress={() => settleDebt(line.id, debt.id)}
+                        style={({ pressed }) => [styles.debtSettle, pressed && styles.offerRowPressed]}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Settle ${debt.person}`}
+                      >
+                        <CheckCheck color={VOICE.accent} size={16} strokeWidth={2.2} />
+                      </Pressable>
+                    )}
                   </View>
                 </Entrance>
               ))}

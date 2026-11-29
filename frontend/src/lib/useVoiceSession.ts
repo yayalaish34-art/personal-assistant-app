@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { AppState } from 'react-native';
 import * as Haptics from 'expo-haptics';
 
 import { uuid } from './api';
 import { LiveSession } from './geminiLive';
-import { t, locale } from './i18n';
+import { t, locale, getVoiceLanguage } from './i18n';
 import { startLocationTracking, stopLocationTracking } from './location';
+import { isLikelyNoise } from './noiseFilter';
 import { requestMicrophone } from './permissions';
+import { linesFromSaved, linesToSave } from './savedLines';
 import {
   agentAgenda,
   applyActions,
@@ -24,7 +27,9 @@ import {
   parseSummary,
   clearConversation,
   loadConversation,
+  loadLines,
   saveConversation,
+  saveLines,
   VoiceUnavailableError,
   type AppliedChange,
   type BreakdownItem,
@@ -126,12 +131,22 @@ export type Line = {
   /**
    * When it was said, for the clock under the bubble.
    *
-   * Absent on lines restored from a saved conversation: only the words are
-   * stored, so the alternative to no timestamp is a wrong one saying every
-   * line arrived the moment the screen opened.
+   * Absent on lines rebuilt from the words of a saved conversation alone
+   * (when no saved copy of the lines matches them): only the words are
+   * stored there, so the alternative to no timestamp is a wrong one saying
+   * every line arrived the moment the screen opened.
    */
   at?: number;
+  /**
+   * Brought back from an earlier visit. Its cards are shown as they were, but
+   * their buttons are off: the tasks, debts or free hours behind them may
+   * have changed since.
+   */
+  restored?: boolean;
 };
+
+/** How long the thread on screen waits to settle before it is written down. */
+const LINES_SAVE_MS = 800;
 
 export interface VoiceSession {
   state: VoiceState;
@@ -164,6 +179,11 @@ export interface VoiceSession {
    */
   restart: () => void;
   end: () => void;
+  /**
+   * The user is typing (the text box has focus or holds a draft): the mic
+   * stops sending until they are done, so the room is not taken for them.
+   */
+  setTyping: (typing: boolean) => void;
 }
 
 export function useVoiceSession(options: {
@@ -215,6 +235,17 @@ export function useVoiceSession(options: {
   userNameRef.current = userName;
   const onChangedRef = useRef(onChanged);
   onChangedRef.current = onChanged;
+  /** The text box is in use; a session opened meanwhile starts muted. */
+  const typingRef = useRef(false);
+  /**
+   * The session was closed because the app left the screen, not by the user:
+   * coming back opens it again.
+   */
+  const backgroundedRef = useRef(false);
+  /** `historyRef` holds a line still being spoken, not yet saved. */
+  const unsavedRef = useRef(false);
+  /** The lines last written to storage, so an unchanged thread is not written again. */
+  const savedLinesRef = useRef<Line[]>([]);
 
   const setPhase = useCallback((next: VoiceState) => {
     stateRef.current = next;
@@ -227,6 +258,7 @@ export function useVoiceSession(options: {
     historyRef.current = [...historyRef.current, { role, content: text }];
     // Saved after every line, so closing the screen mid-thought and coming
     // back does not lose what was already said.
+    unsavedRef.current = false;
     void saveConversation(historyRef.current);
   }, []);
 
@@ -249,8 +281,42 @@ export function useVoiceSession(options: {
         historyRef.current = [...h.slice(0, live.index), { role, content: text }, ...h.slice(live.index + 1)];
       }
     }
+    unsavedRef.current = !final;
     if (final) void saveConversation(historyRef.current);
   }, []);
+
+  /**
+   * Saves a line still being spoken. Only when there is one: a save stamps
+   * the thread as fresh, and merely opening and closing the screen should not
+   * keep an old conversation from going cold.
+   */
+  const saveUnsaved = useCallback(() => {
+    if (!unsavedRef.current) return;
+    unsavedRef.current = false;
+    void saveConversation(historyRef.current);
+  }, []);
+
+  /**
+   * Writes the thread on screen down, cards and all, next to the words.
+   *
+   * Not while a line is still being spoken: the words saved so far are a turn
+   * behind the screen then, and lines stored against them would be thrown
+   * out as out of step. The end of the line comes with a save of its own.
+   */
+  const saveShown = useCallback(() => {
+    if (unsavedRef.current) return;
+    const shown = linesRef.current;
+    if (shown === savedLinesRef.current) return;
+    savedLinesRef.current = shown;
+    void saveLines(linesToSave(shown), historyRef.current);
+  }, []);
+
+  // Once the thread has been still for a moment, rather than on every word
+  // of a reply as it streams in.
+  useEffect(() => {
+    const timer = setTimeout(saveShown, LINES_SAVE_MS);
+    return () => clearTimeout(timer);
+  }, [lines, saveShown]);
 
   /** The user has asked for something new: its additions start a fresh count. */
   const newRequest = useCallback((turn: string) => {
@@ -411,18 +477,27 @@ export function useVoiceSession(options: {
     (e: unknown) => {
       if (doneRef.current) return;
       const message = (e as Error)?.message ?? String(e);
+      // A rate limit is kept apart from the quota: "too many requests a
+      // minute" clears by itself, and calling it "out of credits" sent people
+      // looking for a billing problem that was not there. Only the words of a
+      // real quota or billing error count as one.
+      const quota = /quota|credit|exhausted|billing/i.test(message);
       const reason =
         e instanceof VoiceUnavailableError
           ? e.reason
-          : /quota|credit|limit/i.test(message)
+          : quota
             ? 'quota'
-            : null;
+            : /^busy:|rate limit/i.test(message)
+              ? 'busy'
+              : null;
       console.warn('[voice] session failed:', reason ?? '', message);
       setError(reason ?? message);
       notice(
         reason === 'quota'
           ? t('voice.noCredits')
-          : reason === 'unconfigured'
+          : reason === 'busy'
+            ? t('voice.busy')
+            : reason === 'unconfigured'
             ? t('voice.notConfigured')
             : `${t('voice.hiccup')}\n⚠️ ${message}`,
       );
@@ -457,7 +532,19 @@ export function useVoiceSession(options: {
       const earlier = await loadConversation();
       if (cancelled) return;
       historyRef.current = earlier;
-      setLines(earlier.map((m) => ({ id: uuid(), role: m.role, text: m.content })));
+      if (earlier.length === 0) {
+        setLines([]);
+      } else if (linesRef.current.length === 0) {
+        // The thread as it was left, cards included, when the copy saved with
+        // it matches these words; otherwise the words alone, as lines. A
+        // `restart` on the same screen keeps what it already shows instead.
+        const kept = linesFromSaved(await loadLines(earlier));
+        if (cancelled) return;
+        const shown: Line[] =
+          kept && kept.length > 0 ? kept : earlier.map((m) => ({ id: uuid(), role: m.role, text: m.content }));
+        savedLinesRef.current = shown;
+        setLines(shown);
+      }
 
       setPhase('starting');
       try {
@@ -469,6 +556,10 @@ export function useVoiceSession(options: {
           {
             onUserText: (n, text) => {
               if (doneRef.current) return;
+              // A phantom turn ("Chiche." in a Hebrew conversation) is not
+              // shown or saved. The transcript grows word by word, so a line
+              // already on screen is left as it is rather than torn out.
+              if (!liveLinesRef.current.has(`u${runId}:${n}`) && isLikelyNoise(text, getVoiceLanguage())) return;
               newRequest(`u${runId}:${n}`);
               spoken('user', `u${runId}:${n}`, text, false);
             },
@@ -479,6 +570,15 @@ export function useVoiceSession(options: {
               if (!doneRef.current) setPhase(phase);
             },
             onToolCall: (name, args) => runToolRef.current(name, args),
+            onDeleteHeld: (titles) => {
+              if (doneRef.current || titles.length === 0) return;
+              // Written by the app, not by her: the user sees exactly what
+              // their yes would delete, whatever she says out loud. The same
+              // list held twice in a row is shown once.
+              const text = t('voice.confirmDelete', { items: titles.join(', ') });
+              if (linesRef.current[linesRef.current.length - 1]?.text === text) return;
+              notice(text);
+            },
             onEnded: (error) => {
               sessionRef.current = null;
               if (doneRef.current) return;
@@ -489,13 +589,18 @@ export function useVoiceSession(options: {
               setPhase('stopped');
             },
           },
+          getVoiceLanguage(),
         );
 
-        if (cancelled) {
+        // `doneRef` too: the app may have gone to the background while the
+        // session was opening, and a mic left open there is the bug this
+        // guards against.
+        if (cancelled || doneRef.current) {
           void session.close();
           return;
         }
         sessionRef.current = session;
+        session.setMuted(typingRef.current);
         setPhase('listening');
 
         const typed = pendingRef.current;
@@ -510,9 +615,43 @@ export function useVoiceSession(options: {
       }
     })();
 
+    // Leaving the app closes the conversation. Nothing in the app is meant to
+    // listen in the background, and an open session there kept the mic live
+    // (with the system's recording indicator on) until the OS stopped it.
+    // iOS passes through `inactive` on the way out; Android goes straight to
+    // `background`. Coming back opens a new session on the same thread, with
+    // no greeting, the way `restart` does.
+    const appState = AppState.addEventListener('change', (next) => {
+      if (next === 'active') {
+        if (!backgroundedRef.current) return;
+        backgroundedRef.current = false;
+        restartRef.current();
+        return;
+      }
+      // Ended by the user, failed, or never allowed the mic: nothing to stop,
+      // and nothing to reopen on the way back.
+      if (doneRef.current || stateRef.current === 'stopped' || stateRef.current === 'unavailable') return;
+      backgroundedRef.current = true;
+      // Whatever was said so far, a reply cut off half way included, and the
+      // cards beside it.
+      saveUnsaved();
+      saveShown();
+      doneRef.current = true;
+      const session = sessionRef.current;
+      sessionRef.current = null;
+      void session?.close().catch(() => undefined);
+      setPhase('stopped');
+    });
+
     return () => {
       cancelled = true;
       doneRef.current = true;
+      appState.remove();
+      // The reply being spoken is only saved once it is finished. Leaving in
+      // the middle of it would lose it, so what was heard so far is kept —
+      // and the thread on screen with it, which may still be waiting to save.
+      saveUnsaved();
+      saveShown();
       const session = sessionRef.current;
       sessionRef.current = null;
       void session?.close().catch(() => undefined);
@@ -583,6 +722,14 @@ export function useVoiceSession(options: {
     setPhase('starting');
     setRunId((n) => n + 1);
   }, [setPhase]);
+  /** For the app-state listener, which outlives the render that made it. */
+  const restartRef = useRef(restart);
+  restartRef.current = restart;
+
+  const setTyping = useCallback((typing: boolean) => {
+    typingRef.current = typing;
+    sessionRef.current?.setMuted(typing);
+  }, []);
 
   /**
    * A typed turn. It joins the same conversation as a spoken one, so the two
@@ -621,7 +768,7 @@ export function useVoiceSession(options: {
     (lineId: string, iso: string) => {
       const line = linesRef.current.find((l) => l.id === lineId);
       const offer = line?.offer;
-      if (!offer || line?.chosen) return;
+      if (!offer || line?.chosen || line?.restored) return;
       if (new Date(iso).getTime() <= Date.now()) return;
 
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -671,7 +818,7 @@ export function useVoiceSession(options: {
   const chooseCard = useCallback(
     (lineId: string, label: string) => {
       const line = linesRef.current.find((l) => l.id === lineId);
-      if (!line?.cards?.selectable || line.chosenCard) return;
+      if (!line?.cards?.selectable || line.chosenCard || line.restored) return;
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       setLines((prev) => prev.map((l) => (l.id === lineId ? { ...l, chosenCard: label } : l)));
       send(label);
@@ -682,7 +829,7 @@ export function useVoiceSession(options: {
   const checkItem = useCallback(
     (lineId: string, itemId: string) => {
       const line = linesRef.current.find((l) => l.id === lineId);
-      if (!line?.checklist) return;
+      if (!line?.checklist || line.restored) return;
       const item = line.checklist.items.find((i) => i.id === itemId);
       if (!item || item.checked) return;
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -708,7 +855,7 @@ export function useVoiceSession(options: {
   const settleDebt = useCallback(
     (lineId: string, debtId: string) => {
       const line = linesRef.current.find((l) => l.id === lineId);
-      if (!line?.debtSummary) return;
+      if (!line?.debtSummary || line.restored) return;
       const debt = line.debtSummary.debts.find((d) => d.id === debtId);
       if (!debt) return;
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -757,5 +904,6 @@ export function useVoiceSession(options: {
     startOver,
     restart,
     end,
+    setTyping,
   };
 }

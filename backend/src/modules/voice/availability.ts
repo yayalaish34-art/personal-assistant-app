@@ -139,7 +139,12 @@ function zoneOffset(instant: number, timeZone: string): number {
   return asUtc - (instant - (instant % 1000));
 }
 
-function fromLocal(
+/**
+ * The instant a wall-clock time in `timeZone` names. Exported so callers that
+ * reason in local hours ("not before 9", "the evening") turn them into
+ * instants the same way the windows were built.
+ */
+export function fromLocal(
   year: number,
   month: number,
   day: number,

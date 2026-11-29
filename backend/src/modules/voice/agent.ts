@@ -5,7 +5,8 @@ import { getOpenAI } from '../chat/llm.js';
 import { config } from '../../config.js';
 import { logger } from '../../lib/logger.js';
 import { reviewSchedule, type KnownEvent, type ProposedEvent } from './schedule.js';
-import { findTime, today, type AvailabilityEvent } from './availability.js';
+import { findTime, fromLocal, today, type AvailabilityEvent } from './availability.js';
+import { toZonedIso } from './slots.js';
 import {
   geocode,
   geocodePlace,
@@ -17,6 +18,7 @@ import {
   drivingMinutes,
   eventPoint,
   type Point,
+  type TravelLeg,
 } from './travel.js';
 import { classifyErrand } from './errand-classifier.js';
 import { CATEGORY_OSM_TAGS } from './places-index.js';
@@ -45,6 +47,9 @@ const CONFIRMED_CLASH_HELP =
 
 const CONFIRMED_TIGHT_HELP =
   'Set true ONLY when you already told the user this time is close to another event whose place is unknown and they explicitly said to book it anyway. Never set it on a first attempt.';
+
+const CONFIRMED_PAST_HELP =
+  'Set true ONLY when you already told the user this time has already passed and they explicitly said to record it at that time anyway. Never set it on a first attempt.';
 
 /** Every category the local snapshot knows, so the tool can ask for any of them. */
 const NEARBY_CATEGORIES = Object.keys(CATEGORY_OSM_TAGS) as [string, ...string[]];
@@ -255,6 +260,7 @@ export const ACTION_TOOLS = [
               'Place that triggers the reminder (city, neighbourhood, or landmark). Set only when the user said something like "when I\'m near X" / "כשאהיה ב-X". Not for an event location.',
           },
           confirmedClash: { type: 'boolean', description: CONFIRMED_CLASH_HELP },
+          confirmedPast: { type: 'boolean', description: CONFIRMED_PAST_HELP },
         },
         required: ['title'],
       },
@@ -275,6 +281,7 @@ export const ACTION_TOOLS = [
           dueAt: { type: ['string', 'null'], description: 'ISO-8601 with offset, or null to clear.' },
           notes: { type: 'string' },
           confirmedClash: { type: 'boolean', description: CONFIRMED_CLASH_HELP },
+          confirmedPast: { type: 'boolean', description: CONFIRMED_PAST_HELP },
         },
         required: ['id', 'matchTitle'],
       },
@@ -768,7 +775,7 @@ export const ACTION_TOOLS = [
     function: {
       name: 'plan_recurring_goal',
       description:
-        "Turn a recurring plan into REAL CALENDAR EVENTS in one call. Two modes:\n\n(A) SPECIFIC MODE — user named exact weekdays and a clock time ('every Monday at seven', 'כל יום שני בשעה 19', 'שני רביעי שישי ב-20:00'): pass `weekdays` + `timeOfDay` + `durationMinutes`. The handler creates one event per named weekday for the next `weeksAhead` weeks (default 2), at exactly the time given, no free-window search.\n\n(B) GOAL MODE — user named a count per week with no specific day ('three workouts this week', 'study four evenings'): pass `timesPerWeek` + optional `preferredPeriod`. The handler searches free windows and picks that many non-adjacent slots.\n\nIn BOTH modes the handler creates the calendar events directly — not a proposal, actual events, pushed to the device in this turn. After this returns, confirm aloud in one short sentence what landed; do NOT call create_event for the same slots, do NOT re-propose, do NOT ask the user to confirm.",
+        "Turn a recurring plan into REAL CALENDAR EVENTS in one call. Two modes:\n\n(A) SPECIFIC MODE — user named exact weekdays and a clock time ('every Monday at seven', 'כל יום שני בשעה 19', 'שני רביעי שישי ב-20:00'): pass `weekdays` + `timeOfDay` + `durationMinutes`. The handler creates one event per named weekday for the next `weeksAhead` weeks (default 2), at exactly the time given, no free-window search. If the user named days but no time, still pass `weekdays` without `timeOfDay`: nothing is created and you are told to ask for the time.\n\n(B) GOAL MODE — user named a count per week with no specific day ('three workouts this week', 'study four evenings'): pass `timesPerWeek` + optional `preferredPeriod`, and `earliestHour`/`latestHour` when the user bounded the hours ('not before 9' → earliestHour 9, 'done by 20:00' → latestHour 20). The handler searches free windows and picks that many non-adjacent slots inside those bounds.\n\nIn BOTH modes the handler creates the calendar events directly — not a proposal, actual events, pushed to the device in this turn. After this returns, confirm aloud in one short sentence what landed; do NOT call create_event for the same slots, do NOT re-propose, do NOT ask the user to confirm.",
       parameters: {
         type: 'object',
         properties: {
@@ -808,6 +815,14 @@ export const ACTION_TOOLS = [
             type: 'string',
             enum: ['morning', 'afternoon', 'evening', 'any'],
             description: 'GOAL MODE only. When in the day. Default any — call it only when the user said so.',
+          },
+          earliestHour: {
+            type: 'number',
+            description: 'GOAL MODE only. 0-23. No slot starts before this hour. Pass when the user said "not before 9", "from 10" → 9, 10.',
+          },
+          latestHour: {
+            type: 'number',
+            description: 'GOAL MODE only. 0-23. Every slot ends by this hour. Pass when the user said "until 20:00", "not after 8 pm" → 20.',
           },
           reminderMinutesBefore: {
             type: 'number',
@@ -1080,6 +1095,7 @@ export const ACTION_TOOLS = [
             type: 'boolean',
             description: CONFIRMED_TIGHT_HELP,
           },
+          confirmedPast: { type: 'boolean', description: CONFIRMED_PAST_HELP },
         },
         required: ['title', 'startsAt'],
       },
@@ -1101,6 +1117,7 @@ export const ACTION_TOOLS = [
           note: { type: 'string' },
           location: { type: 'string', description: 'Where it happens, if that is changing.' },
           confirmedTight: { type: 'boolean', description: CONFIRMED_TIGHT_HELP },
+          confirmedPast: { type: 'boolean', description: CONFIRMED_PAST_HELP },
         },
         required: ['id', 'matchTitle'],
       },
@@ -1140,6 +1157,7 @@ const ARG_SCHEMAS = {
     priority: z.enum(['Low', 'Medium', 'High']).optional(),
     locationHint: z.string().min(1).max(120).optional(),
     confirmedClash: z.boolean().optional(),
+    confirmedPast: z.boolean().optional(),
   }),
   update_task: z.object({
     id: z.string().min(1),
@@ -1148,6 +1166,7 @@ const ARG_SCHEMAS = {
     dueAt: z.union([isoString, z.null()]).optional(),
     notes: z.string().optional(),
     confirmedClash: z.boolean().optional(),
+    confirmedPast: z.boolean().optional(),
   }),
   complete_task: z.object({ id: z.string().min(1), matchTitle: z.string().min(1) }),
   delete_task: z.object({ id: z.string().min(1), matchTitle: z.string().min(1) }),
@@ -1344,6 +1363,8 @@ const ARG_SCHEMAS = {
       .optional(),
     durationMinutes: z.number().positive().max(8 * 60).optional(),
     preferredPeriod: z.enum(['morning', 'afternoon', 'evening', 'any']).optional(),
+    earliestHour: z.number().int().min(0).max(23).optional(),
+    latestHour: z.number().int().min(0).max(23).optional(),
     reminderMinutesBefore: z.number().int().min(0).max(1440).optional(),
   }),
   cluster_errands: z.object({
@@ -1393,6 +1414,7 @@ const ARG_SCHEMAS = {
     note: z.string().optional(),
     location: z.string().max(120).optional(),
     confirmedTight: z.boolean().optional(),
+    confirmedPast: z.boolean().optional(),
   }),
   update_event: z.object({
     id: z.string().min(1),
@@ -1403,6 +1425,7 @@ const ARG_SCHEMAS = {
     note: z.string().optional(),
     location: z.string().max(120).optional(),
     confirmedTight: z.boolean().optional(),
+    confirmedPast: z.boolean().optional(),
   }),
   delete_event: z.object({ id: z.string().min(1), matchTitle: z.string().min(1) }),
 } as const;
@@ -2135,8 +2158,9 @@ export function buildSystemPrompt(input: {
     '  matters most before deleting or cancelling: "cancel the meeting" with two',
     '  meetings on the calendar is a question, not a guess.',
     '- Deleting or cancelling more than two entries in one request ("delete all',
-    '  my tasks") needs one yes first, even when told not to ask: say how many',
-    '  and ask once. A misheard sentence must not be able to empty a list.',
+    '  my tasks") needs one yes, even when told not to ask. Do not ask before',
+    '  calling: call the deletions, the app holds them and shows the list, then',
+    '  ask once. A misheard sentence must not be able to empty a list.',
     '- If a request is missing a time you cannot reasonably guess, ask one short question.',
     '- After acting, say what you did in one sentence.',
     '- For anything about their schedule, answer from the agenda below. Asked',
@@ -2521,6 +2545,14 @@ export async function executeToolCall(
       logger.info({ args }, 'voice agent asked for free time');
       return { content: await answerFreeTime(args, input, actions), consultedFreeTime: true };
   }
+
+  // A time that has already gone by is asked about first, before anything
+  // else is said about it: a clash or a journey at a time that is over is
+  // the wrong question to be asking.
+  const past = outcome.action
+    ? reviewPastTime(outcome.action, input.now.getTime(), input.timezone)
+    : null;
+  if (past) return answered(past);
 
   // Two tasks at one time, or a task in the middle of a meeting: asked about,
   // not added. Events get the same from reviewProposedTime below.
@@ -4106,19 +4138,20 @@ export function answerBudgetAlert(
       .filter(([, limit]) => Number(limit) > 0)
       .map(([cat, limit]) => {
         const spent = spentByCat.get(cat) ?? 0;
-        const remaining = Math.max(0, Number(limit) - spent);
+        // Plain numbers: the card (parseBudget in the app) draws the gauge
+        // from `spent` and `limit` and drops any row where they are not
+        // numbers. Formatted strings here meant the card never appeared.
         return {
           name: cat,
-          budget: amt(Number(limit)),
-          spent: amt(spent),
-          remaining: amt(remaining),
+          spent: Math.round(spent * 100) / 100,
+          limit: Number(limit),
           pct: Math.round((spent / Number(limit)) * 100),
         };
       });
     actions.push({
       tool: 'present_budget',
       arguments: {
-        title: 'Budget',
+        title: input.language === 'he' ? 'תקציב' : 'Budget',
         monthProgressPct: Math.round(monthProgress * 100),
         daysLeft,
         categories: categoriesCard,
@@ -4188,47 +4221,79 @@ export function answerCreateSavingsGoal(
 
   // Approximate current monthly net from the past ~60 days of money entries,
   // so the realism check isn't blind. A positive number is money coming in on
-  // net; a negative one is net spend.
+  // net; a negative one is net spend. Entries dated after now are left out: a
+  // salary typed in ahead of payday is not money the user has had yet.
   const sinceMs = nowMs - 60 * 24 * 60 * 60 * 1000;
-  const recent = input.snapshot.money.filter((r) => Date.parse(r.date) >= sinceMs);
+  const recent = input.snapshot.money.filter((r) => {
+    const at = Date.parse(r.date);
+    return at >= sinceMs && at <= nowMs;
+  });
   const inc = recent.filter((r) => r.kind === 'income').reduce((s, r) => s + r.amount, 0);
   const out = recent.filter((r) => r.kind === 'expense').reduce((s, r) => s + r.amount, 0);
   const netPerMonth = (inc - out) / 2;
-  const realistic = netPerMonth >= perMonth;
+
+  // The same net already pays for any other savings goal still open. Those
+  // goals live as tasks whose notes this function wrote ("Needed per month:"),
+  // so their monthly amounts are read back from there; judging a second goal
+  // against the whole net would call both realistic when together they are not.
+  const committedElsewhere = input.snapshot.tasks
+    .filter((t) => !t.isDone && typeof t.notes === 'string' && t.notes.startsWith('Savings goal.'))
+    .reduce((sum, t) => {
+      const m = /Needed per month:\s*(-?\d+(?:\.\d+)?)/.exec(t.notes!);
+      const n = m ? Number(m[1]) : 0;
+      return Number.isFinite(n) && n > 0 ? sum + n : sum;
+    }, 0);
+  const freeNet = netPerMonth - committedElsewhere;
+  const realistic = freeNet >= perMonth;
 
   const cur = input.snapshot.currency ? ` ${input.snapshot.currency}` : '';
   const amt = (n: number) => `${Math.round(n * 100) / 100}${cur}`;
+  const he = input.language === 'he';
 
   // Spawn the goal as a task so the device at least shows it on the list;
-  // notes carry the metadata until a first-class goal entity exists.
+  // notes carry the metadata until a first-class goal entity exists. The
+  // notes stay in English: the "Needed per month:" line is read back above.
+  // 09:00 on the deadline in the user's own zone — a fixed +02:00 put an
+  // April deadline at 10:00, since Israel is on +03:00 by then.
+  const deadlineIso = toZonedIso(fromLocal(y!, m!, d!, 9, 0, zone), zone);
   actions.push({
     tool: 'create_task',
     arguments: {
       title: `${title} — יעד חיסכון`,
-      dueAt: `${deadline}T09:00:00+02:00`,
+      dueAt: deadlineIso,
       notes:
         `Savings goal.\nTarget: ${amt(targetAmount)}\nAlready saved: ${amt(currentSaved)}\n` +
         `Deadline: ${deadline} (${daysLeft} days)\nNeeded per month: ${amt(perMonth)}\nRecent net/month: ${amt(netPerMonth)}`,
     },
   });
 
-  // And a summary card so the pace is on screen the moment this returns.
+  // And a summary card so the pace is on screen the moment this returns. The
+  // net is the user's whole monthly net, not this goal's — the highlight says
+  // so, since "Recent net" next to the goal's numbers read like the goal's.
+  const otherGoals =
+    committedElsewhere > 0
+      ? he
+        ? ` (אחרי ${amt(committedElsewhere)} ליעדים אחרים)`
+        : ` (after ${amt(committedElsewhere)} for other goals)`
+      : '';
+  const paceLine = he
+    ? realistic
+      ? `הנטו שלך בחודשים האחרונים: ${amt(netPerMonth)} לחודש${otherGoals} — בקצב`
+      : `הנטו שלך בחודשים האחרונים: ${amt(netPerMonth)} לחודש${otherGoals} — חסרים ${amt(perMonth - freeNet)} לחודש`
+    : realistic
+      ? `Your overall net, recent months: ${amt(netPerMonth)}/mo${otherGoals} — on pace`
+      : `Your overall net, recent months: ${amt(netPerMonth)}/mo${otherGoals} — short by ${amt(perMonth - freeNet)}/mo`;
   actions.push({
     tool: 'present_summary',
     arguments: {
       title: title,
       stats: [
-        { label: 'Target', value: amt(targetAmount) },
-        { label: 'Saved', value: amt(currentSaved) },
-        { label: 'Remaining', value: amt(remaining) },
-        { label: 'Per month', value: amt(perMonth) },
+        { label: he ? 'יעד' : 'Target', value: amt(targetAmount) },
+        { label: he ? 'נחסך' : 'Saved', value: amt(currentSaved) },
+        { label: he ? 'נותר' : 'Remaining', value: amt(remaining) },
+        { label: he ? 'נדרש בחודש' : 'Per month', value: amt(perMonth) },
       ],
-      highlights: [
-        `${daysLeft} days to go`,
-        realistic
-          ? `Recent net ${amt(netPerMonth)}/mo — on pace`
-          : `Recent net ${amt(netPerMonth)}/mo — short by ${amt(perMonth - netPerMonth)}/mo`,
-      ],
+      highlights: [he ? `עוד ${daysLeft} ימים` : `${daysLeft} days to go`, paceLine],
     },
   });
 
@@ -4243,6 +4308,7 @@ export function answerCreateSavingsGoal(
       daysLeft,
       perMonth,
       recentNetPerMonth: netPerMonth,
+      committedToOtherGoalsPerMonth: committedElsewhere,
       realistic,
     },
     instruction: realistic
@@ -4523,6 +4589,20 @@ export async function answerPlanRecurringGoal(
     : [];
   const timeOfDay = typeof args.timeOfDay === 'string' ? args.timeOfDay.trim() : '';
   const timeMatch = /^(\d{1,2}):(\d{2})$/.exec(timeOfDay);
+  // Days named but no clock time: this used to fall through to goal mode,
+  // which ignored the days and booked whatever hour it found free — Friday
+  // and Sunday became Tuesday at 08:00. Named days are the user's choice;
+  // the hour is a question, not a guess.
+  if (rawWeekdays.length > 0 && !timeMatch) {
+    return JSON.stringify({
+      ok: false,
+      needsTime: true,
+      weekdays: rawWeekdays,
+      error: 'Nothing was created: the days were named but not the time.',
+      instruction:
+        'Ask the user once, in one short sentence, at what time on those days. Then call plan_recurring_goal again with the same weekdays plus timeOfDay ("HH:MM"). Do not pick a time yourself and do not call create_event.',
+    });
+  }
   if (rawWeekdays.length > 0 && timeMatch) {
     const hour = Math.min(23, Math.max(0, parseInt(timeMatch[1]!, 10)));
     const minute = Math.min(59, Math.max(0, parseInt(timeMatch[2]!, 10)));
@@ -4615,37 +4695,67 @@ export async function answerPlanRecurringGoal(
     searchDays: 7,
   });
 
-  // Flatten and filter by duration + preferred period.
-  const hourFromIso = (iso: string): number => {
-    const h = new Intl.DateTimeFormat('en-GB', {
-      timeZone: zone,
-      hour: '2-digit',
-      hour12: false,
-    }).format(new Date(iso));
-    return Number(h);
-  };
-  const inPeriod = (h: number): boolean => {
-    if (period === 'any') return true;
-    if (period === 'morning') return h >= 6 && h < 12;
-    if (period === 'afternoon') return h >= 12 && h < 17;
-    return h >= 17 && h < 22;
-  };
+  // Place each slot INSIDE its free window, within the period and the hours
+  // the user allowed. This used to test only the hour a window opened and
+  // book the slot at that opening: a free day's window opens at 08:00, so
+  // "in the evening" found nothing on a free day (08 is not evening) and an
+  // 08:00 slot went straight through "not before 9".
+  //   start ≥ window start, period start, earliestHour
+  //   start < period end (a "morning" slot starts in the morning)
+  //   end   ≤ window end, 22:00 for the evening, latestHour
+  const earliestHour = typeof args.earliestHour === 'number' ? args.earliestHour : null;
+  const latestHour = typeof args.latestHour === 'number' ? args.latestHour : null;
+  const PERIODS = {
+    morning: { from: 6, startBefore: 12, endBy: null },
+    afternoon: { from: 12, startBefore: 17, endBy: null },
+    evening: { from: 17, startBefore: 22, endBy: 22 },
+  } as const;
+  const bounds = period === 'any' ? null : PERIODS[period];
+  const QUARTER = 15 * 60_000;
 
-  const slots = days.flatMap((d) =>
-    d.windows
-      .filter((w) => w.minutes >= duration)
-      .filter((w) => inPeriod(hourFromIso(w.startsAt)))
-      .map((w) => ({ date: d.date, startsAt: w.startsAt, windowMinutes: w.minutes })),
-  );
+  const slots = days.flatMap((d) => {
+    const [y, mo, dd] = d.date.split('-').map(Number);
+    const at = (hour: number) => fromLocal(y!, mo!, dd!, hour, 0, zone);
+    return d.windows.flatMap((w) => {
+      const windowStart = Date.parse(w.startsAt);
+      const windowEnd = Date.parse(w.endsAt);
+      if (!Number.isFinite(windowStart) || !Number.isFinite(windowEnd)) return [];
+      let lo = windowStart;
+      let hi = windowEnd;
+      let startBefore = Infinity;
+      if (bounds) {
+        lo = Math.max(lo, at(bounds.from));
+        startBefore = at(bounds.startBefore);
+        if (bounds.endBy !== null) hi = Math.min(hi, at(bounds.endBy));
+      }
+      if (earliestHour !== null) lo = Math.max(lo, at(earliestHour));
+      if (latestHour !== null) hi = Math.min(hi, at(latestHour));
+      // A tidy quarter-hour start when the window has room for it.
+      const rounded = Math.ceil(lo / QUARTER) * QUARTER;
+      const start = rounded + duration * 60_000 <= hi ? rounded : lo;
+      if (start >= startBefore || start + duration * 60_000 > hi) return [];
+      return [
+        {
+          date: d.date,
+          startsAt: toZonedIso(start, zone),
+          windowMinutes: Math.round((hi - start) / 60_000),
+        },
+      ];
+    });
+  });
 
   if (slots.length === 0) {
+    const hours =
+      earliestHour !== null || latestHour !== null
+        ? ` between ${earliestHour ?? 0}:00 and ${latestHour ?? 24}:00`
+        : '';
     return JSON.stringify({
       ok: true,
       proposed: [],
       note:
         period === 'any'
-          ? `No ${duration}-minute windows found in the next 7 days. Say the week is packed and ask the user how to make room.`
-          : `No ${duration}-minute windows in the ${period} slot across the next 7 days. Ask if another time of day works.`,
+          ? `No ${duration}-minute windows${hours} found in the next 7 days. Say the week is packed and ask the user how to make room.`
+          : `No ${duration}-minute windows in the ${period}${hours} across the next 7 days. Ask if another time of day works.`,
     });
   }
 
@@ -4929,6 +5039,63 @@ function clockIn(zone: string, ms: number): string {
 }
 
 /**
+ * A few minutes either side of "now" are still now. "Remind me now" comes
+ * back from the model as a time a minute or two behind the clock, and that
+ * is not something to ask about.
+ */
+const PAST_GRACE_MINUTES = 5;
+
+/**
+ * Stops an event or a timed task from being written at a time that is over.
+ *
+ * The model works the date out from words, and "Thursday at nine" said on
+ * Thursday at noon came back as this morning: the dentist was booked three
+ * hours ago and nobody was told. Nothing is written; she says the time has
+ * passed and asks, and a clear "yes, put it there" comes back with
+ * `confirmedPast` — someone logging what already happened is allowed to.
+ *
+ * A task with only a date (midnight or 23:59 on the clock) is past only once
+ * its whole day is: "pay the bill today" said in the afternoon is fine.
+ */
+function reviewPastTime(action: VoiceAction, now: number, zone: string): string | null {
+  const args = action.arguments;
+  if (args.confirmedPast === true) return null;
+
+  let when: string | null = null;
+  let dateOnly = false;
+  if (action.tool === 'create_event' || action.tool === 'update_event') {
+    when = typeof args.startsAt === 'string' ? args.startsAt : null;
+  } else if (action.tool === 'create_task' || action.tool === 'update_task') {
+    when = typeof args.dueAt === 'string' ? args.dueAt : null;
+    if (when) {
+      const ms = Date.parse(when);
+      const clock = Number.isFinite(ms) ? clockIn(zone, ms) : '';
+      dateOnly = clock === '00:00' || clock === '23:59';
+    }
+  }
+  if (!when) return null;
+  const at = Date.parse(when);
+  if (!Number.isFinite(at)) return null;
+
+  if (dateOnly) {
+    if (today(zone, at) >= today(zone, now)) return null;
+  } else if (at >= now - PAST_GRACE_MINUTES * 60_000) {
+    return null;
+  }
+
+  const said = dateOnly ? today(zone, at) : localWhen(when, zone, now);
+  const kind = action.tool === 'create_event' || action.tool === 'update_event' ? 'scheduled' : 'added';
+  return JSON.stringify({
+    ok: false,
+    needsConfirmation: true,
+    error: `Not ${kind} yet: ${said} has already passed (it is now ${localWhen(new Date(now).toISOString(), zone, now)}).`,
+    instruction:
+      `Do not write it on your own. Tell the user in one short sentence that ${said} has already passed, and ask whether they meant a later time (for example the same time next week or tomorrow) or want it recorded at that past time. ` +
+      'If they name another time, use that time. Only if they clearly say to keep the past time, call the same tool again with the same arguments plus confirmedPast: true.',
+  });
+}
+
+/**
  * Stops a task from landing on a time that is already taken.
  *
  * A task with a time rings at that time, the way a meeting does, so two at
@@ -4980,11 +5147,16 @@ function reviewTaskTime(action: VoiceAction, snapshot: Snapshot, zone: string): 
   });
 }
 
+/** Less spare than this between two meetings is said out loud as tight. */
+const TIGHT_SPARE_MINUTES = 15;
+
 /**
  * Turns a create or move that cannot be kept into an offer of times that can.
  *
  * Returns null when there is nothing to say — a different tool, no time on it,
- * or a time that is perfectly fine — and the caller carries on unchanged.
+ * or a time that is perfectly fine with no journey to mention — and the caller
+ * carries on unchanged. A fine time with a journey either side comes back
+ * with the same action and a result that tells her how long the drive is.
  *
  * The model is told the tool did not do what it asked for, in the same shape
  * as any other refusal, so its closing sentence says the meeting was not made
@@ -5053,7 +5225,41 @@ async function reviewProposedTime(
       : undefined,
     args.confirmedTight === true,
   );
-  if (verdict.ok) return null;
+  if (verdict.ok) {
+    if (!verdict.legs?.length) return null;
+    // The booking goes through exactly as it would have; only what she hears
+    // back grows. Without this a fitting journey was never mentioned, and the
+    // person was left to work out the drive to Haifa for themselves.
+    const travel = verdict.legs.map((l) => {
+      const spare = l.availableMinutes - l.neededMinutes;
+      return {
+        from: l.fromPlace,
+        to: l.toPlace,
+        fromTitle: l.fromTitle,
+        toTitle: l.toTitle,
+        neededMinutes: l.neededMinutes,
+        availableMinutes: l.availableMinutes,
+        spareMinutes: spare,
+        drive: spokenDuration(l.neededMinutes),
+        spare: spokenDuration(spare),
+        basis: l.basis === 'route' ? 'google_route' : 'estimate',
+        tight: spare < TIGHT_SPARE_MINUTES,
+      };
+    });
+    return {
+      action,
+      result: JSON.stringify({
+        ok: true,
+        travel,
+        instruction:
+          'It is booked. Also mention the journey in one short sentence, using the drive and spare wording given: ' +
+          '"the drive from <from> to <to> takes <drive>, so you\'ll have <spare> spare". ' +
+          'When basis is "estimate" the minutes are only a straight-line minimum, not a route: give no drive time and no spare time, ' +
+          'say only that the journey from <from> to <to> should fit but traffic is unknown, so check it before leaving. ' +
+          'When tight is true, say it is tight. Do not add numbers of your own.',
+      }),
+    };
+  }
 
   const offer: VoiceAction = {
     tool: 'offer_times',
@@ -5096,10 +5302,15 @@ async function reviewProposedTime(
     };
   }
 
+  const impossibleLeg = (t: TravelLeg) =>
+    `They would be at "${t.fromTitle}" in ${t.fromPlace} and could not reach ${t.toPlace} in ${t.availableMinutes} minutes — it needs at least ${t.neededMinutes}.`;
+  // A clash can come with an impossible journey as well; both are said, so
+  // the next time she offers is not one the journey rules out.
   const because =
     verdict.reason === 'clash'
-      ? `"${verdict.clashWith}" is already at that time.`
-      : `They would be at "${verdict.travel.fromTitle}" in ${verdict.travel.fromPlace} and could not reach ${verdict.travel.toPlace} in ${verdict.travel.availableMinutes} minutes — it needs at least ${verdict.travel.neededMinutes}.`;
+      ? `"${verdict.clashWith}" is already at that time.` +
+        (verdict.travel ? ` Also: ${impossibleLeg(verdict.travel)}` : '')
+      : impossibleLeg(verdict.travel);
 
   return {
     action: offer,

@@ -333,7 +333,7 @@ export const he: Dict = {
   'form.taskPlaceholder': 'לסיים את עיצוב דף הנחיתה',
   'form.eventPlaceholder': 'פגישה עם לקוח',
   'form.description': 'תיאור',
-  'form.descriptionPlaceholder': 'לעצב את דף הנחיתה החדש להשקת המוצר.',
+  'form.descriptionPlaceholder': 'פרטים נוספים (לא חובה)',
   'form.startDate': 'תאריך התחלה ושעה',
   'form.dueDate': 'תאריך יעד ושעה',
   'form.priority': 'עדיפות',
@@ -388,6 +388,8 @@ export const he: Dict = {
   'voice.hiccup': 'סליחה, פספסתי את זה. תגיד שוב?',
   'voice.noCredits':
     'נגמרו הקרדיטים בחשבון שלי, אז אני לא יכולה לשמוע או לענות כרגע. תטענו אותו ואני חוזרת מיד.',
+  'voice.busy': 'יותר מדי בקשות כרגע. נסו שוב בעוד דקה.',
+  'voice.confirmDelete': 'למחוק את: {{items}}?',
   'voice.notConfigured':
     'עוד לא הוגדרתי בשרת — מפתח ה-API חסר או נדחה. ברגע שזה יסודר אני חוזרת.',
   'voice.drawing': 'מציירת…',
@@ -468,6 +470,10 @@ export const he: Dict = {
   'form.endTime': 'שעת סיום',
   'form.badEndTime': 'בדוק את השעות',
   'form.badEndTimeBody': 'שעת הסיום חייבת להיות אחרי שעת ההתחלה.',
+  'form.saveChanges': 'שמור שינויים',
+  'form.overlapTitle': 'השעה הזו כבר תפוסה',
+  'form.overlapBody': 'כבר בשעה הזו: {{titles}}. לשמור בכל זאת?',
+  'form.saveAnyway': 'שמור בכל זאת',
   'notify.taskTitle': '{{title}}',
   'notify.taskBody': 'תזכורת קטנה — זה היה למשבצת של היום.',
   'notify.taskBodyLead': 'עוד {{minutes}} דקות — רוצה להתחיל?',

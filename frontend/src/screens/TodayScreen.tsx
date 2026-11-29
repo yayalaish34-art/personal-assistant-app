@@ -691,23 +691,29 @@ function SuggestedCard({
   item,
   tone,
   when,
+  overdue = false,
   onOpen,
 }: {
   item: AgendaItem;
   tone: (typeof AURA_CYCLE)[number];
   when: string;
+  /** A task whose time today has passed and that is still not done. */
+  overdue?: boolean;
   onOpen: () => void;
 }) {
   const start = { textAlign: alignStart() } as const;
   const Mark = rowIcon(item);
   const Chevron = isRTL() ? ChevronLeft : ChevronRight;
+  // Said before the time, so a card from this morning is not read as next.
+  const late = overdue ? t('today.status.overdue') : '';
+  const said = [late, when].filter(Boolean).join(', ');
 
   return (
     <Pressable
       onPress={onOpen}
       style={styles.card}
       accessibilityRole="button"
-      accessibilityLabel={`${item.title}${when ? `, ${when}` : ''}`}
+      accessibilityLabel={`${item.title}${said ? `, ${said}` : ''}`}
     >
       <Mark color={AURA[tone].ink} size={22} strokeWidth={2} />
       <Text style={[styles.cardTitle, start]} numberOfLines={2}>
@@ -715,6 +721,7 @@ function SuggestedCard({
       </Text>
       <View style={styles.cardFoot}>
         <Text style={[styles.cardWhen, start]} numberOfLines={1}>
+          {late ? <Text style={styles.cardLate}>{`${late} · `}</Text> : null}
           {when}
         </Text>
         <Chevron color={colors.textMuted} size={15} strokeWidth={2.2} />
@@ -876,15 +883,37 @@ export default function TodayScreen() {
   const done = useMemo(() => items.filter((i) => statusOf(i, now) === 'done').length, [items, now]);
   const taskCount = useMemo(() => items.filter((i) => i.kind === 'task').length, [items]);
 
-  /** The next few open things, in clock order. */
-  const suggested = useMemo(
-    () =>
-      items
-        .filter((i) => statusOf(i, now) !== 'done')
-        .sort((a, b) => (a.time || '99:99').localeCompare(b.time || '99:99'))
-        .slice(0, SUGGESTED),
-    [items, now],
-  );
+  /** Local HH:MM now, the same shape as an item's `time`, so the two compare as strings. */
+  const nowTime = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+
+  /**
+   * The next few open things: what is still ahead first, in clock order, then
+   * the tasks whose time has already gone by, marked as late.
+   *
+   * An undone task is never "done" by the clock (see statusOf), so sorting by
+   * time alone put this morning's task first and called it next. Events need
+   * no such care: once one ends it is done and drops out; one under way counts
+   * as ahead. A task at 00:00 or 23:59 carries only a date, not a time, so it
+   * is never late during its own day.
+   */
+  const suggested = useMemo(() => {
+    const isLate = (i: AgendaItem) =>
+      i.kind === 'task' &&
+      !i.isDone &&
+      Boolean(i.time) &&
+      i.time !== '00:00' &&
+      i.time !== '23:59' &&
+      i.time < nowTime;
+    const byTime = (a: AgendaItem, b: AgendaItem) =>
+      (a.time || '99:99').localeCompare(b.time || '99:99');
+    const open = items.filter((i) => statusOf(i, now) !== 'done');
+    const ahead = open.filter((i) => !isLate(i)).sort(byTime);
+    const late = open.filter(isLate).sort(byTime);
+    return [
+      ...ahead.map((item) => ({ item, overdue: false })),
+      ...late.map((item) => ({ item, overdue: true })),
+    ].slice(0, SUGGESTED);
+  }, [items, now, nowTime]);
 
   /** What is on right now, for the foot. */
   const current = useMemo(
@@ -893,12 +922,13 @@ export default function TodayScreen() {
   );
 
   /** What the bell shows: the rest of today, in clock order. */
-  const ahead = useMemo(() => {
-    const nowTime = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-    return items
-      .filter((i) => i.time && i.time >= nowTime)
-      .sort((a, b) => a.time.localeCompare(b.time));
-  }, [items, now]);
+  const ahead = useMemo(
+    () =>
+      items
+        .filter((i) => i.time && i.time >= nowTime)
+        .sort((a, b) => a.time.localeCompare(b.time)),
+    [items, nowTime],
+  );
 
   const openItem = (item: AgendaItem) =>
     navigation.navigate('EntryForm', { kind: item.kind, id: item.id });
@@ -1034,7 +1064,7 @@ export default function TodayScreen() {
           </Entrance>
         ) : (
           <View style={styles.cards}>
-            {suggested.map((item, index) => (
+            {suggested.map(({ item, overdue }, index) => (
               <Entrance
                 key={`${item.kind}-${item.id}`}
                 delay={320 + index * 60}
@@ -1045,6 +1075,7 @@ export default function TodayScreen() {
                   item={item}
                   tone={AURA_CYCLE[index % AURA_CYCLE.length]}
                   when={item.time ? ltr(to12h(item.time)) : t('tasks.noDue')}
+                  overdue={overdue}
                   onOpen={() => openItem(item)}
                 />
               </Entrance>
@@ -1364,6 +1395,7 @@ const styles = themed(() =>
     cardTitle: { fontSize: 14, ...font(700), color: NIGHT.ink, letterSpacing: -0.2, lineHeight: 18 },
     cardFoot: { flexDirection: 'row', alignItems: 'center', gap: 6 },
     cardWhen: { flex: 1, fontSize: 12, ...font(500), color: NIGHT.sub },
+    cardLate: { ...font(700), color: colors.danger },
     empty: { ...glass, borderRadius: 18, paddingVertical: spacing.lg, alignItems: 'center' },
     emptyText: { fontSize: 15, ...font(600), color: NIGHT.sub },
 

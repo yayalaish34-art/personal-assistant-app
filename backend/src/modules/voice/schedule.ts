@@ -1,5 +1,5 @@
 import { findFreeSlots, findClash, type SlotEvent, type SlotPrefs } from './slots.js';
-import { findImpossibleLeg, type TravelLeg } from './travel.js';
+import { findImpossibleLeg, findTravelLegs, type TravelLeg } from './travel.js';
 import { UNKNOWN_PLACE_MINUTES } from './availability.js';
 
 /**
@@ -35,11 +35,25 @@ export interface KnownEvent extends SlotEvent {
 }
 
 export type ScheduleVerdict =
-  | { ok: true }
+  | {
+      ok: true;
+      /**
+       * The journeys into and out of the meeting, when a placed neighbour that
+       * day is somewhere else. They all fit — this is for saying how long the
+       * drive is and how much time is spare, not for refusing.
+       */
+      legs?: TravelLeg[];
+    }
   | {
       ok: false;
       reason: 'clash';
       clashWith: string;
+      /**
+       * Set when, besides the clash, a journey around the new time cannot be
+       * made either. Told only the clash, the user picks a time next to it
+       * and hears about the journey on the second try.
+       */
+      travel?: TravelLeg;
       durationMinutes: number;
       options: string[];
     }
@@ -172,15 +186,22 @@ export async function reviewSchedule(
   const tightThreshold = Math.max(UNKNOWN_PLACE_MINUTES, prefs?.bufferMinutes ?? 0);
 
   const clash = findClash(proposed.startsAt, minutes, others);
-  const leg = clash
-    ? null
-    : await findImpossibleLeg(withProposal(others, proposed, proposed.startsAt, minutes));
+  // Checked even when the hour is taken: both reasons are worth saying in one
+  // go. The overlapping pair itself is skipped by findImpossibleLeg, and any
+  // Google route it asks for is behind the budget in maps/budget.ts.
+  const leg = await findImpossibleLeg(withProposal(others, proposed, proposed.startsAt, minutes));
   const tight =
     clash || leg || allowTight
       ? null
       : findTightNeighbour(proposed, proposed.startsAt, minutes, others, tightThreshold);
 
-  if (!clash && !leg && !tight) return { ok: true };
+  if (!clash && !leg && !tight) {
+    // Worked out only once the booking is going ahead, so a refusal never
+    // pays for routes nobody will hear about.
+    const self = withProposal([], proposed, proposed.startsAt, minutes)[0]!;
+    const legs = await findTravelLegs(self, others, timeZone);
+    return legs.length > 0 ? { ok: true, legs } : { ok: true };
+  }
 
   // Free by the clock first, then genuinely reachable. The pool is deliberately
   // wider than what gets offered, because the travel filter removes some.
@@ -211,6 +232,7 @@ export async function reviewSchedule(
       ok: false,
       reason: 'clash',
       clashWith: clash.title,
+      ...(leg ? { travel: leg } : {}),
       durationMinutes: minutes,
       options,
     };

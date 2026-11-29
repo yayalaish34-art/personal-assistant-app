@@ -35,6 +35,7 @@ import {
 } from 'lucide-react-native';
 
 import { Screen, GreetingHeader, SweepText } from '../components/ui';
+import { PriorityDot } from '../components/PriorityDot';
 import { Entrance, Pressable, PopIn, CountUp, animateLayout } from '../components/motion';
 import { api } from '../lib/api';
 import { storage } from '../lib/storage';
@@ -724,6 +725,7 @@ function SuggestedCard({
           {late ? <Text style={styles.cardLate}>{`${late} · `}</Text> : null}
           {when}
         </Text>
+        {item.kind === 'task' && !item.isDone ? <PriorityDot priority={item.priority} /> : null}
         <Chevron color={colors.textMuted} size={15} strokeWidth={2.2} />
       </View>
     </Pressable>

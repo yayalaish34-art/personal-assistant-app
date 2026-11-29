@@ -39,6 +39,7 @@ import { api } from '../lib/api';
 import { navigationUrls } from '../lib/places';
 import { askSeriesScope } from '../lib/seriesUi';
 import { layoutDay, visualMinutes } from '../lib/dayLayout';
+import { PriorityDot } from '../components/PriorityDot';
 import { storage } from '../lib/storage';
 import {
   statusOf,
@@ -275,6 +276,7 @@ function EntryRow({
         ) : null}
       </View>
       {item.repeats ? <Repeat color={colors.textMuted} size={15} strokeWidth={2} /> : null}
+      {item.kind === 'task' && !done ? <PriorityDot priority={item.priority} label /> : null}
       {item.kind === 'event' && !done && item.location?.trim() ? (
         <Pressable
           onPress={() => openNavigation(item)}

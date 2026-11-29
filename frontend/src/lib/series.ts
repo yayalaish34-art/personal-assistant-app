@@ -11,6 +11,8 @@
 // All of it is plain functions over strings and Dates in the device's own
 // time zone: no React Native imports, so the backend's tests run this file.
 
+import type { ExtraReminder } from './prep';
+
 /** How a series repeats. `time` and `durationMinutes` are shared by every occurrence. */
 export interface Recurrence {
   freq: 'weekly' | 'monthly';
@@ -278,6 +280,8 @@ export interface EventEdit {
   startsAt?: string;
   endsAt?: string;
   reminderMinutesBefore?: number | null;
+  /** Set by the assistant's reminders tool, not by the form. */
+  extraReminders?: ExtraReminder[];
 }
 
 export interface RowUpdate {

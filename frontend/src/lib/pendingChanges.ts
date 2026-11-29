@@ -9,6 +9,7 @@
 // No React Native imports: the backend's tests import this file directly.
 // Words come in as a function so the screen can pass its translations.
 
+import { describeReminderSet } from './prep';
 import { describeRecurrence, readRecurrence } from './series';
 
 export interface PendingAction {
@@ -34,6 +35,8 @@ export interface PendingItem {
   title: string;
   /** Day and time, amount, quantity — whatever says which one it is. */
   detail?: string;
+  /** Listed under the row: a project's tasks, each with its day and what it waits for. */
+  lines?: string[];
 }
 
 /** Tools that change the user's data. Everything else is a card or a lookup. */
@@ -41,6 +44,8 @@ export const WRITE_TOOLS = new Set([
   'create_event',
   'update_event',
   'delete_event',
+  'set_event_reminders',
+  'create_project',
   'create_task',
   'update_task',
   'complete_task',
@@ -93,6 +98,8 @@ export interface KnownEntry {
   endsAt?: string | null;
   /** Money entries: what it is for, so "Mark paid" can say how much. */
   amount?: number;
+  /** A task: a due at local midnight is a day with no hour, and is shown as one. */
+  isTask?: boolean;
 }
 
 /** "Thu 3 Dec" for a plain YYYY-MM-DD; '' for anything that is not one. */
@@ -122,12 +129,51 @@ export function monthName(month: unknown, tag: string): string {
   }
 }
 
+/**
+ * A task's due as the card says it. Local midnight is how the app stores "that
+ * day, no time" — so it reads "Thu 3 Dec", not "Thu 3 Dec, 00:00".
+ */
+export function dueLabel(iso: unknown, tag: string): string {
+  if (typeof iso !== 'string' || !iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  if (d.getHours() === 0 && d.getMinutes() === 0) return dayLabel(iso, tag);
+  return whenLabel(iso, tag);
+}
+
 /** "Tue 1 Dec, 10:00–11:00" for an existing entry, or '' when it has no time. */
 function knownWhen(k: KnownEntry | undefined, tag: string): string {
   if (!k?.startsAt) return '';
+  if (k.isTask) return dueLabel(k.startsAt, tag);
   const start = whenLabel(k.startsAt, tag);
   const end = timeLabel(k.endsAt, tag);
   return end ? `${start}–${end}` : start;
+}
+
+/** "7 tasks · by Thu 3 Dec" for a project row. */
+function projectDetail(a: Record<string, unknown>, tag: string, t: Words, count?: number): string {
+  const n = count ?? (typeof a.taskCount === 'number' ? a.taskCount : 0);
+  const by = dueDayLabel(typeof a.deadline === 'string' ? a.deadline.slice(0, 10) : '', tag);
+  return [
+    n === 1 ? t('project.oneTask') : n > 0 ? t('project.tasks', { count: n }) : '',
+    by && t('project.by', { date: by }),
+  ]
+    .filter(Boolean)
+    .join(' · ');
+}
+
+/** One task of a project, as a line under the project's row. */
+function projectTaskLine(a: Record<string, unknown>, titles: Map<string, string>, tag: string, t: Words): string {
+  const waits = (Array.isArray(a.dependsOn) ? a.dependsOn : [])
+    .map((id) => (typeof id === 'string' ? titles.get(id) : undefined))
+    .filter((x): x is string => !!x);
+  return [
+    str(a.title) || '—',
+    dueLabel(a.dueAt, tag),
+    waits.length > 0 && t('project.waitsFor', { names: waits.join(', ') }),
+  ]
+    .filter(Boolean)
+    .join(' · ');
 }
 
 /** One change as the card shows it, or null for a tool that changes nothing. */
@@ -188,10 +234,28 @@ export function describeChange(
         verb: a.wholeSeries === true ? t('series.deleteSeries') : t('pending.deleteEvent'),
         detail: [was, a.wholeSeries === true && `· ${t('series.fromHereOn')}`].filter(Boolean).join(' ') || undefined,
       };
+    case 'set_event_reminders':
+      // "Reminders · Meeting at Azrieli · 07:40 get ready, 08:30 leave" — the
+      // times are the event's own start less the minutes asked for.
+      return {
+        ...base,
+        title: existing?.title || str(a.matchTitle) || name,
+        section: 'calendar',
+        verb: t('prep.remindersVerb'),
+        detail: describeReminderSet(existing?.startsAt, a.reminders, t, tag),
+      };
+    case 'create_project':
+      // "New project · Launch · 7 tasks" — describeChanges lists the tasks under it.
+      return {
+        ...base,
+        section: 'tasks',
+        verb: t('project.newProject'),
+        detail: projectDetail(a, tag, t),
+      };
     case 'create_task':
-      return { ...base, section: 'tasks', verb: t('pending.newTask'), detail: whenLabel(a.dueAt, tag) || undefined };
+      return { ...base, section: 'tasks', verb: t('pending.newTask'), detail: dueLabel(a.dueAt, tag) || undefined };
     case 'update_task': {
-      const moved = a.dueAt === null ? t('pending.noDate') : whenLabel(a.dueAt, tag);
+      const moved = a.dueAt === null ? t('pending.noDate') : dueLabel(a.dueAt, tag);
       return {
         ...base,
         title: existing?.title || str(a.matchTitle) || name,
@@ -310,8 +374,31 @@ export function describeChanges(
 ): PendingItem[] {
   const items: PendingItem[] = [];
   const seriesRows = new Map<string, PendingItem>();
+  // A new project is ONE row — "New project · Launch · 7 tasks" — with its
+  // tasks listed under it. Its tasks are the create_task changes that carry its
+  // projectId; approving the row saves the project and all of them.
+  const projectRows = new Map<string, PendingItem>();
+  const projectTitles = new Map<string, string>();
   for (const action of actions) {
     const a = action.arguments ?? {};
+    if (action.tool === 'create_project' && typeof a.projectId === 'string') {
+      const item = describeChange(action, newKey(), t, tag, known, money);
+      if (item) {
+        const row: PendingItem = { ...item, actions: [action], lines: [] };
+        projectRows.set(a.projectId, row);
+        items.push(row);
+        continue;
+      }
+    }
+    const projectRow =
+      action.tool === 'create_task' && typeof a.projectId === 'string' ? projectRows.get(a.projectId) : undefined;
+    if (projectRow) {
+      projectRow.actions!.push(action);
+      if (typeof a.taskId === 'string') projectTitles.set(a.taskId, str(a.title));
+      projectRow.lines!.push(projectTaskLine(a, projectTitles, tag, t));
+      projectRow.detail = projectDetail(projectRow.action.arguments, tag, t, projectRow.lines!.length);
+      continue;
+    }
     const seriesId = action.tool === 'create_event' && typeof a.seriesId === 'string' ? a.seriesId : '';
     const rec = seriesId ? readRecurrence(a.recurrence) : undefined;
     if (seriesId && rec) {

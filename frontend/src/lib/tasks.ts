@@ -1,6 +1,7 @@
 import type { Priority } from '../theme';
 import type { Event, Task } from './api';
 import { locale } from './i18n';
+import { taskPriority } from './projects';
 
 // Task helpers shared by the Today / Calendar / Add Task screens.
 //
@@ -98,6 +99,8 @@ export type AgendaItem = {
   locationPlaceId?: string | null;
   /** Events only: this is one occurrence of a repeating event. */
   repeats?: boolean;
+  /** Tasks only: how much it matters, from its field or the old note prefix. */
+  priority?: Priority;
 };
 
 /** Wire event → local-time agenda item. */
@@ -140,6 +143,7 @@ export function taskToItem(t: Task): AgendaItem {
     dueTime: due ? toTimeStr(due) : '',
     notes: t.notes ?? '',
     isDone: t.isDone,
+    ...(taskPriority(t) ? { priority: taskPriority(t)! } : {}),
   };
 }
 

@@ -31,6 +31,7 @@ import {
   parseDebt,
   parseWeather,
   parseSummary,
+  parsePrep,
   clearConversation,
   loadConversation,
   loadLines,
@@ -49,6 +50,7 @@ import {
   type DebtData,
   type WeatherData,
   type SummaryData,
+  type PrepData,
   type TurnMessage,
   type TimeOffer,
   type VoiceAction,
@@ -91,6 +93,7 @@ const DISPLAY_TOOLS = new Set([
   'present_checklist', 'present_confirmation', 'present_budget',
   'present_timeline', 'present_actions', 'present_debt',
   'present_weather', 'present_summary', 'present_delete_picker',
+  'present_prep',
 ]);
 
 export type VoiceState =
@@ -136,6 +139,8 @@ export type Line = {
   weather?: WeatherData;
   /** Summary with stats and highlights. */
   summary?: SummaryData;
+  /** Getting ready for a meeting: when to get ready and leave, and the way there. */
+  prep?: PrepData;
   /** What one request added, to be shown sorted by section. */
   breakdown?: BreakdownItem[];
   /**
@@ -209,6 +214,8 @@ export interface VoiceSession {
   hush: () => void;
   /** Settle a debt from a debt card. */
   settleDebt: (lineId: string, debtId: string) => void;
+  /** The "Set reminders" button of a meeting plan: get-ready and leave reminders on the event. */
+  setPrepReminders: (lineId: string) => void;
   undoLast: () => void;
   /** Forget the thread and start over from a greeting. */
   startOver: () => void;
@@ -503,6 +510,7 @@ export function useVoiceSession(options: {
         debtSummary: pick('present_debt', parseDebt),
         weather: pick('present_weather', parseWeather),
         summary: pick('present_summary', parseSummary),
+        prep: pick('present_prep', parsePrep),
       };
       // Once the breakdown is up for this request it already lists what
       // landed; a checklist, confirmation or summary of the same entries
@@ -1075,7 +1083,7 @@ export function useVoiceSession(options: {
       try {
         const [{ events }, { tasks }] = await Promise.all([api.listEvents(), api.listTasks()]);
         for (const e of events) known[e.id] = { title: e.title, startsAt: e.startsAt, endsAt: e.endsAt };
-        for (const k of tasks) known[k.id] = { title: k.title, startsAt: k.dueAt };
+        for (const k of tasks) known[k.id] = { title: k.title, startsAt: k.dueAt, isTask: true };
       } catch {
         /* the names alone, then */
       }
@@ -1342,6 +1350,49 @@ export function useVoiceSession(options: {
     [changed],
   );
 
+  /**
+   * The user's own tap on "Set reminders", with the card's times in front of
+   * them: that is the yes, so this applies straight away — the same footing
+   * as Delete on a delete list or tapping an offered time — rather than
+   * raising a second approval card that repeats the same two lines. (When
+   * SHE proposes reminders, `set_event_reminders` is held on the approval
+   * card like any other change.) Undo is the usual one; the button turns into
+   * "Reminders set".
+   */
+  const setPrepReminders = useCallback(
+    (lineId: string) => {
+      screenBusyRef.current();
+      const line = linesRef.current.find((l) => l.id === lineId);
+      const prep = line?.prep;
+      if (!prep || line.restored || prep.remindersSet || !prep.eventId || prep.reminders.length === 0) return;
+      const mark = (remindersSet: boolean) =>
+        setLines((prev) =>
+          prev.map((l) => (l.id === lineId && l.prep ? { ...l, prep: { ...l.prep, remindersSet } } : l)),
+        );
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      mark(true);
+      void applyActions([
+        {
+          tool: 'set_event_reminders',
+          arguments: { id: prep.eventId, matchTitle: prep.title, reminders: prep.reminders },
+        },
+      ]).then((applied) => {
+        if (applied.length === 0) {
+          // `applyActions` swallows its own failures: empty means nothing was
+          // written (the event is gone, or those moments have passed).
+          mark(false);
+          notice(t('prep.setFailed'));
+          return;
+        }
+        changed(applied);
+        sessionRef.current?.sendContext(
+          `[APP] The user tapped "Set reminders" on the plan for "${prep.title}": reminders are now set. Confirm in a few words; do not call set_event_reminders yourself.`,
+        );
+      });
+    },
+    [changed, notice],
+  );
+
   const startOver = useCallback(() => {
     historyRef.current = [];
     liveLinesRef.current = new Map();
@@ -1370,6 +1421,7 @@ export function useVoiceSession(options: {
     toggleApprovalItem,
     hush,
     settleDebt,
+    setPrepReminders,
     undoLast,
     startOver,
     restart,

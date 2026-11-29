@@ -18,7 +18,7 @@ export const KEEP_LINES = 80;
 /** The card fields a line can carry; a line with none of them and no text has nothing to show. */
 const VISUALS = [
   'offer', 'cards', 'checklist', 'confirmation', 'budget', 'timeline',
-  'debtSummary', 'weather', 'summary', 'breakdown', 'deletePicker', 'approval',
+  'debtSummary', 'weather', 'summary', 'breakdown', 'deletePicker', 'approval', 'prep',
 ] as const;
 
 /**

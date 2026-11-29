@@ -21,7 +21,7 @@ import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import * as Haptics from 'expo-haptics';
 import { LinearGradient } from 'expo-linear-gradient';
 import Svg, { Circle, Path } from 'react-native-svg';
-import { X, Mic, Undo2, RotateCcw, Send, CheckCheck, Check, Clock, ArrowUpRight, ArrowDownLeft, Sun, Cloud, CloudRain, CloudLightning, Snowflake, CloudSun, Wind, CloudFog, TrendingUp, TrendingDown, Minus, Star, CalendarDays, ListTodo, ShoppingCart, Wallet, MapPin, Navigation, CalendarClock, HandCoins } from 'lucide-react-native';
+import { Trash2, X, Mic, Undo2, RotateCcw, Send, CheckCheck, Check, Clock, ArrowUpRight, ArrowDownLeft, Sun, Cloud, CloudRain, CloudLightning, Snowflake, CloudSun, Wind, CloudFog, TrendingUp, TrendingDown, Minus, Star, CalendarDays, ListTodo, ShoppingCart, Wallet, MapPin, Navigation, CalendarClock, HandCoins } from 'lucide-react-native';
 
 import { Glow } from '../components/ui';
 import { api } from '../lib/api';
@@ -360,6 +360,7 @@ export default function AssistantScreen() {
   const {
     state, lines, level, error, undoable,
     toggle, send, chooseTime, chooseCard, checkItem, settleDebt, undoLast, startOver, restart, end,
+    toggleDeletePick, deletePicked, hush,
     setTyping,
   } =
     useVoiceSession({ userName: name || undefined });
@@ -605,7 +606,7 @@ export default function AssistantScreen() {
     const showOffer = offer && offer.options.length > 0;
     const showCards = line.cards && line.cards.items.length > 0;
     const showBreakdown = line.breakdown && line.breakdown.length > 0;
-    const hasVisual = showOffer || showCards || line.checklist || line.confirmation || line.budget || line.timeline || line.debtSummary || line.weather || line.summary || showBreakdown;
+    const hasVisual = showOffer || showCards || line.checklist || line.deletePicker || line.confirmation || line.budget || line.timeline || line.debtSummary || line.weather || line.summary || showBreakdown;
 
     if (line.role === 'user') {
       return (
@@ -729,17 +730,14 @@ export default function AssistantScreen() {
               {line.checklist.items.map((item, i) => (
                 <Entrance key={item.id} delay={140 + i * 40} from={12}>
                   <Pressable
-                    onPress={() => !item.checked && checkItem(line.id, item.id)}
-                    // From an earlier visit the ticks are as they were then;
-                    // the list itself may have moved on, so it is not tapped
-                    // from here.
-                    disabled={item.checked || line.restored}
-                    style={({ pressed }) => [
-                      styles.checkRow,
-                      pressed && !item.checked && styles.offerRowPressed,
-                    ]}
+                    // A second tap takes a tick back. From an earlier visit
+                    // the ticks are as they were then; the list itself may
+                    // have moved on, so it is not tapped from here.
+                    onPress={() => checkItem(line.id, item.id)}
+                    disabled={line.restored}
+                    style={({ pressed }) => [styles.checkRow, pressed && styles.offerRowPressed]}
                     accessibilityRole="checkbox"
-                    accessibilityState={{ checked: item.checked, disabled: item.checked || line.restored }}
+                    accessibilityState={{ checked: item.checked, disabled: line.restored }}
                     accessibilityLabel={item.label}
                   >
                     <View style={[styles.checkBox, item.checked && styles.checkBoxDone]}>
@@ -761,6 +759,77 @@ export default function AssistantScreen() {
                   </Pressable>
                 </Entrance>
               ))}
+            </View>
+          ) : null}
+
+          {line.deletePicker ? (
+            <View style={[styles.offerStack, line.text ? styles.offerStackSpaced : null]}>
+              {line.deletePicker.title ? (
+                <Text style={[styles.cardTitle, start]}>{line.deletePicker.title}</Text>
+              ) : null}
+              {line.deletePicker.items.map((item, i) => {
+                const picker = line.deletePicker!;
+                const gone = picker.deleted?.includes(item.id) ?? false;
+                const ticked = picker.selected.includes(item.id) || gone;
+                const locked = line.restored || Boolean(picker.deleted);
+                return (
+                  <Entrance key={item.id} delay={140 + i * 40} from={12}>
+                    <Pressable
+                      onPress={() => toggleDeletePick(line.id, item.id)}
+                      disabled={locked}
+                      style={({ pressed }) => [
+                        styles.checkRow,
+                        ticked && !gone && styles.deleteRowOn,
+                        pressed && styles.offerRowPressed,
+                      ]}
+                      accessibilityRole="checkbox"
+                      accessibilityState={{ checked: ticked, disabled: locked }}
+                      accessibilityLabel={item.label}
+                    >
+                      <View style={[styles.checkBox, ticked && styles.deleteBoxOn]}>
+                        {ticked ? <Check color={VOICE.ink} size={14} strokeWidth={2.5} /> : null}
+                      </View>
+                      <View style={styles.checkContent}>
+                        <Text
+                          style={[styles.cardLabel, start, gone && styles.checkLabelDone]}
+                          numberOfLines={2}
+                        >
+                          {item.label}
+                        </Text>
+                        {item.detail ? (
+                          <Text style={[styles.cardDetail, start]} numberOfLines={1}>
+                            {item.detail}
+                          </Text>
+                        ) : null}
+                      </View>
+                    </Pressable>
+                  </Entrance>
+                );
+              })}
+              {line.deletePicker.deleted ? (
+                <Text style={[styles.cardDetail, start]}>
+                  {t('voice.deletedCount', { count: line.deletePicker.deleted.length })}
+                </Text>
+              ) : line.restored ? null : (
+                <Pressable
+                  onPress={() => deletePicked(line.id)}
+                  disabled={line.deletePicker.selected.length === 0}
+                  style={({ pressed }) => [
+                    styles.deleteButton,
+                    line.deletePicker!.selected.length === 0 && styles.deleteButtonOff,
+                    pressed && styles.offerRowPressed,
+                  ]}
+                  accessibilityRole="button"
+                  accessibilityLabel={t('voice.deleteSelected', { count: line.deletePicker.selected.length })}
+                >
+                  <Trash2 color="#FFFFFF" size={16} strokeWidth={2.2} />
+                  <Text style={styles.deleteButtonText}>
+                    {line.deletePicker.selected.length > 0
+                      ? t('voice.deleteSelected', { count: line.deletePicker.selected.length })
+                      : t('voice.pickToDelete')}
+                  </Text>
+                </Pressable>
+              )}
             </View>
           ) : null}
 
@@ -1054,6 +1123,9 @@ export default function AssistantScreen() {
 
       <ScrollView
         ref={scrollRef}
+        // Any touch on the thread — a tick, a card, a scroll — means the user
+        // is busy with the screen, and her talking over it only gets in the way.
+        onTouchStart={hush}
         style={styles.transcript}
         contentContainerStyle={styles.transcriptContent}
         showsVerticalScrollIndicator={false}
@@ -1188,7 +1260,11 @@ export default function AssistantScreen() {
             // Sending keeps the keyboard up, as a chat does: the next line can
             // follow straight on. Dragging the thread is the way out.
             submitBehavior="submit"
-            onFocus={() => setFocused(true)}
+            onFocus={() => {
+              // Going to type: she stops talking at once.
+              hush();
+              setFocused(true);
+            }}
             onBlur={() => setFocused(false)}
             editable={state !== 'unavailable' || error === 'microphone'}
           />
@@ -1423,6 +1499,23 @@ const styles = themed(() =>
     },
     checkContent: { flex: 1, gap: 1 },
     checkLabelDone: { textDecorationLine: 'line-through', opacity: 0.5 },
+
+    // ── Delete list ──
+    /** A row ticked for deletion: edged in the delete red, so it reads as "going". */
+    deleteRowOn: { borderWidth: 1, borderColor: colors.danger },
+    deleteBoxOn: { borderColor: colors.danger, backgroundColor: colors.danger },
+    deleteButton: {
+      marginTop: 4,
+      borderRadius: 16,
+      minHeight: 48,
+      backgroundColor: colors.danger,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 8,
+    },
+    deleteButtonOff: { opacity: 0.45 },
+    deleteButtonText: { ...font(700), fontSize: 15, color: '#FFFFFF' },
 
     // ── Confirmation card ──
     confirmCard: {

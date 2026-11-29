@@ -577,6 +577,32 @@ export const ACTION_TOOLS = [
   {
     type: 'function' as const,
     function: {
+      name: 'present_delete_picker',
+      description:
+        'Show the user a list to pick what to delete, with a checkbox per entry and a Delete button. Call this AT ONCE whenever they want to delete or clear things without naming the exact entries ("I want to delete tasks", "תמחקי לי משימות", "let me clear the list") — never ask "which ones?" in words first. Tasks are the default kind. Pass `ids` only to narrow the list to what they described ("tomorrow\'s tasks"); with no ids, every open entry of that kind is listed. The user ticks and taps Delete themselves; you never call the delete tools for what is on this list.',
+      parameters: {
+        type: 'object',
+        properties: {
+          kind: {
+            type: 'string',
+            enum: ['tasks', 'events', 'shopping', 'money'],
+            description: 'What to delete. Tasks unless they said otherwise.',
+          },
+          ids: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional: the agenda ids to offer, when they narrowed it down. Omit to list them all.',
+            maxItems: 30,
+          },
+          title: { type: 'string', description: 'Optional heading, in their language.' },
+        },
+        required: ['kind'],
+      },
+    },
+  },
+  {
+    type: 'function' as const,
+    function: {
       name: 'present_confirmation',
       description:
         'Show a visual confirmation card after creating or modifying something — a task, event, expense, debt. Call alongside the tool that made the change.',
@@ -1272,6 +1298,11 @@ const ARG_SCHEMAS = {
         }),
       )
       .max(20),
+  }),
+  present_delete_picker: z.object({
+    kind: z.enum(['tasks', 'events', 'shopping', 'money']),
+    ids: z.array(z.string().min(1)).max(30).optional(),
+    title: z.string().max(200).optional(),
   }),
   present_confirmation: z.object({
     title: z.string().min(1).max(200),
@@ -2194,6 +2225,9 @@ export function buildSystemPrompt(input: {
     '- If several entries match what they said, ask which one — briefly. This',
     '  matters most before deleting or cancelling: "cancel the meeting" with two',
     '  meetings on the calendar is a question, not a guess.',
+    '- A request to delete without naming exactly what ("I want to delete tasks",',
+    '  "תמחקי לי משימות") → present_delete_picker at once; never ask "which?" in words',
+    '  and never show present_checklist for it (its taps mark things done).',
     '- Deleting or cancelling more than two entries in one request ("delete all',
     '  my tasks") needs one yes, even when told not to ask. Do not ask before',
     '  calling: call the deletions, the app holds them and shows the list, then',
@@ -2560,6 +2594,8 @@ export async function executeToolCall(
       return answered(await answerSuggestOpportunity(args, input, actions));
     case 'check_weather':
       return answered(await answerCheckWeather(args, input));
+    case 'present_delete_picker':
+      return answered(answerDeletePicker(args, input, actions));
     case 'plan_recurring_goal':
       return answered(await answerPlanRecurringGoal(args, input, actions));
     case 'cluster_errands':
@@ -3086,6 +3122,93 @@ function isLocalityAddress(address: string): boolean {
 function addressInTown(address: string, town: string): boolean {
   const norm = (s: string) => s.toLowerCase().replace(/[-–'"׳״]/g, ' ').replace(/\s+/g, ' ').trim();
   return norm(address).includes(norm(town));
+}
+
+/**
+ * The list the user picks deletions from.
+ *
+ * Asked to delete without naming what, she used to ask "which ones?" in
+ * words, or show the to-do checklist — whose taps mark things done — and it
+ * took four tries to get a list to delete from. Now the list is built here
+ * from the user's own data, never from her text: the titles and dates on
+ * screen are the rows themselves, and an id she made up is simply not there.
+ * The user ticks and taps Delete, and the app deletes exactly that.
+ */
+function answerDeletePicker(
+  args: Record<string, unknown>,
+  input: VoiceTurnInput,
+  actions: VoiceAction[],
+): string {
+  const kind = (['tasks', 'events', 'shopping', 'money'] as const).includes(args.kind as never)
+    ? (args.kind as 'tasks' | 'events' | 'shopping' | 'money')
+    : 'tasks';
+  const wanted = Array.isArray(args.ids)
+    ? new Set((args.ids as unknown[]).filter((v): v is string => typeof v === 'string'))
+    : null;
+  const zone = input.timezone;
+  const nowMs = input.now.getTime();
+  const when = (iso: string | null | undefined) => (iso ? localWhen(iso, zone, nowMs) : '');
+
+  type Row = { id: string; label: string; detail?: string; sort: string };
+  const s = input.snapshot;
+  let rows: Row[] = [];
+  if (kind === 'tasks') {
+    rows = s.tasks
+      .filter((t) => !t.isDone)
+      .map((t) => ({ id: t.id, label: t.title, detail: when(t.dueAt) || undefined, sort: t.dueAt ?? '9' }));
+  } else if (kind === 'events') {
+    // Only what is still ahead: a meeting that already happened is history.
+    rows = s.events
+      .filter((e) => Date.parse(e.endsAt ?? e.startsAt) >= nowMs)
+      .map((e) => ({ id: e.id, label: e.title, detail: when(e.startsAt), sort: e.startsAt }));
+  } else if (kind === 'shopping') {
+    rows = s.shopping.map((i) => ({
+      id: i.id,
+      label: i.name,
+      detail: i.quantity ?? undefined,
+      sort: `${i.isBought ? 1 : 0}${i.name}`,
+    }));
+  } else {
+    rows = s.money.map((m) => ({
+      id: m.id,
+      label: m.description || m.category || String(m.amount),
+      detail: `${m.kind === 'income' ? '+' : '−'}${m.amount}${s.currency ? ` ${s.currency}` : ''} · ${m.date.slice(0, 10)}`,
+      sort: m.date,
+    }));
+  }
+  if (wanted && wanted.size > 0) {
+    const narrowed = rows.filter((r) => wanted.has(r.id));
+    // Ids that match nothing are hers, not the user's: show everything
+    // rather than an empty list.
+    if (narrowed.length > 0) rows = narrowed;
+  }
+  rows.sort((a, b) => a.sort.localeCompare(b.sort));
+  rows = rows.slice(0, 30);
+
+  if (rows.length === 0) {
+    return JSON.stringify({
+      ok: true,
+      empty: true,
+      instruction: 'There is nothing of that kind to delete. Say so in one short sentence.',
+    });
+  }
+
+  actions.push({
+    tool: 'present_delete_picker',
+    arguments: {
+      kind,
+      ...(typeof args.title === 'string' && args.title.trim() ? { title: args.title.trim() } : {}),
+      items: rows.map(({ id, label, detail }) => ({ id, label, ...(detail ? { detail } : {}) })),
+    },
+  });
+  return JSON.stringify({
+    ok: true,
+    shown: rows.length,
+    instruction:
+      'The list is ALREADY on screen with checkboxes and a Delete button. Say in one short sentence to tick what to delete and tap Delete. ' +
+      'Do NOT read the list out, do NOT call any delete tool for these, and do not ask which ones — the user picks on screen. ' +
+      'You will get an [APP] line saying what was deleted.',
+  });
 }
 
 async function answerTravelCheck(

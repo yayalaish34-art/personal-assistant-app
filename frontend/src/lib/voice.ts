@@ -205,6 +205,53 @@ export function parseCards(args: Record<string, unknown>): CardSet | null {
 
 // ── Checklist for tasks / shopping ─────────────────────────────────────────
 
+/**
+ * The list the user picks deletions from. Built by the server from the
+ * user's own rows, so every label is a real title. `selected` and `deleted`
+ * are the screen's own state.
+ */
+export interface DeletePickerData {
+  title?: string;
+  kind: 'tasks' | 'events' | 'shopping' | 'money';
+  items: Array<{ id: string; label: string; detail?: string }>;
+  selected: string[];
+  /** Set once the user has deleted from it: what went. */
+  deleted?: string[];
+}
+
+export function parseDeletePicker(args: Record<string, unknown>): DeletePickerData | null {
+  const kinds = ['tasks', 'events', 'shopping', 'money'] as const;
+  const kind = kinds.includes(args.kind as never) ? (args.kind as DeletePickerData['kind']) : 'tasks';
+  const raw = Array.isArray(args.items) ? args.items : [];
+  const items = raw
+    .filter(
+      (i): i is Record<string, unknown> =>
+        typeof i === 'object' && i !== null &&
+        typeof (i as Record<string, unknown>).id === 'string' &&
+        typeof (i as Record<string, unknown>).label === 'string',
+    )
+    .map((i) => ({
+      id: i.id as string,
+      label: i.label as string,
+      ...(typeof i.detail === 'string' ? { detail: i.detail } : {}),
+    }));
+  if (items.length === 0) return null;
+  return {
+    ...(typeof args.title === 'string' ? { title: args.title } : {}),
+    kind,
+    items,
+    selected: [],
+  };
+}
+
+/** The device tool that removes one entry of each kind. */
+export const DELETE_TOOL: Record<DeletePickerData['kind'], string> = {
+  tasks: 'delete_task',
+  events: 'delete_event',
+  shopping: 'remove_shopping_item',
+  money: 'delete_money_entry',
+};
+
 export interface ChecklistData {
   title?: string;
   kind: 'tasks' | 'shopping';

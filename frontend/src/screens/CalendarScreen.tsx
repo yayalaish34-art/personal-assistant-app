@@ -36,6 +36,7 @@ import {
 } from '../components/motion';
 import { api } from '../lib/api';
 import { navigationUrls } from '../lib/places';
+import { layoutDay, visualMinutes } from '../lib/dayLayout';
 import { storage } from '../lib/storage';
 import {
   statusOf,
@@ -75,6 +76,8 @@ const FIRST_HOUR = 8;
 const LAST_HOUR = 20;
 /** Height of one hour row — an entry's block is sized from its duration. */
 const HOUR_HEIGHT = 62;
+/** The least height a day block is drawn at, so a short event stays tappable. */
+const MIN_BLOCK_HEIGHT = 46;
 /** The rail the hour labels live in. Entry blocks start after it. */
 const GUTTER = 58;
 
@@ -99,6 +102,19 @@ function gutterSide(): { left: number; right: number } {
  */
 function edgeSide(): { left: number } | { right: number } {
   return isRTL() ? { right: 0 } : { left: 0 };
+}
+
+/**
+ * Where a block sits across the day when it shares the time with others: the
+ * layer's width cut into `columns` equal parts, the block in the `column`th.
+ * Columns count from the start edge — the left in English, the right in Hebrew
+ * — and, named physically like `gutterSide`, they do not depend on how the
+ * platform reads a logical inset. A block alone gets the whole width.
+ */
+function columnSlot(column: number, columns: number): ViewStyle {
+  const width = `${100 / columns}%` as const;
+  const offset = `${(100 / columns) * column}%` as const;
+  return isRTL() ? { right: offset, width } : { left: offset, width };
 }
 
 /** The seven days of the week `anchor` falls in, Sunday first. */
@@ -411,28 +427,37 @@ export default function CalendarScreen() {
   );
 
   /** Day view: entries positioned against the hour rail. */
-  const dayEntries = useMemo(
-    () =>
-      items
-        .filter((i) => i.time)
-        .map((item, index) => {
-          const [h, m] = item.time.split(':').map(Number);
-          const startMinutes = Math.max(FIRST_HOUR * 60, (h || 0) * 60 + (m || 0));
-          const startMs = new Date(`${item.date}T${item.time}:00`).getTime();
-          const endMs = item.endsAt ? new Date(item.endsAt).getTime() : NaN;
-          const minutes =
-            !Number.isNaN(endMs) && !Number.isNaN(startMs) && endMs > startMs
-              ? Math.round((endMs - startMs) / 60000)
-              : 60;
-          return {
-            item,
-            index,
-            top: ((startMinutes - FIRST_HOUR * 60) / 60) * HOUR_HEIGHT,
-            height: Math.max(46, (Math.min(minutes, 240) / 60) * HOUR_HEIGHT - 6),
-          };
-        }),
-    [items],
-  );
+  const dayEntries = useMemo(() => {
+    const placed = items
+      .filter((i) => i.time)
+      .map((item, index) => {
+        const [h, m] = item.time.split(':').map(Number);
+        const startMinutes = Math.max(FIRST_HOUR * 60, (h || 0) * 60 + (m || 0));
+        const startMs = new Date(`${item.date}T${item.time}:00`).getTime();
+        const endMs = item.endsAt ? new Date(item.endsAt).getTime() : NaN;
+        const minutes =
+          !Number.isNaN(endMs) && !Number.isNaN(startMs) && endMs > startMs
+            ? Math.round((endMs - startMs) / 60000)
+            : 60;
+        return {
+          item,
+          index,
+          startMinutes,
+          // The length that is drawn, capped the way the height is below.
+          drawnMinutes: Math.min(minutes, 240),
+          top: ((startMinutes - FIRST_HOUR * 60) / 60) * HOUR_HEIGHT,
+          height: Math.max(MIN_BLOCK_HEIGHT, (Math.min(minutes, 240) / 60) * HOUR_HEIGHT - 6),
+        };
+      });
+    // Blocks that share time sit side by side instead of one hiding the other.
+    // The shortest drawn block counts as that long, so a 15-minute event and
+    // one starting 30 minutes after it — which would be drawn over it — split too.
+    const columns = layoutDay(
+      placed.map((p) => ({ start: p.startMinutes, end: p.startMinutes + p.drawnMinutes })),
+      visualMinutes(MIN_BLOCK_HEIGHT, HOUR_HEIGHT),
+    );
+    return placed.map((p, i) => ({ ...p, ...columns[i] }));
+  }, [items]);
 
   const undated = items.filter((i) => !i.time);
   const monthLabel = selected.toLocaleDateString(locale(), { month: 'long', year: 'numeric' });
@@ -623,8 +648,9 @@ export default function CalendarScreen() {
 
             {/* Entries floating over it */}
             <View style={[styles.entryLayer, gutterSide()]} pointerEvents="box-none">
-              {dayEntries.map(({ item, index, top, height }) => {
+              {dayEntries.map(({ item, index, top, height, column, columns }) => {
                 const done = statusOf(item) === 'done';
+                const split = columns > 1;
                 const Icon = entryIcon(item, done);
                 const aura = AURA[AURA_CYCLE[index % AURA_CYCLE.length]];
                 return (
@@ -635,12 +661,16 @@ export default function CalendarScreen() {
                     key={`${shown}-${item.kind}-${item.id}`}
                     delay={stagger(contentBase, index)}
                     from={14}
-                    style={[styles.entrySlot, { top, height }]}
+                    style={[styles.entrySlot, columnSlot(column, columns), { top, height }]}
                   >
                     <Pressable
                       onPress={() => openItem(item)}
                       onLongPress={() => confirmDelete(item)}
-                      style={({ pressed }) => [styles.entry, pressed && styles.pressedDim]}
+                      style={({ pressed }) => [
+                        styles.entry,
+                        split && styles.entrySplit,
+                        pressed && styles.pressedDim,
+                      ]}
                     >
                       {/* The hue at a whisper, over the opaque tile. */}
                       <View style={[StyleSheet.absoluteFill, { backgroundColor: aura.tint }]} />
@@ -654,7 +684,9 @@ export default function CalendarScreen() {
                         >
                           {item.title}
                         </Text>
-                        <Text style={styles.entryTime}>{ltr(to12h(item.time))}</Text>
+                        <Text style={styles.entryTime} numberOfLines={1}>
+                          {ltr(to12h(item.time))}
+                        </Text>
                       </View>
                       {item.kind === 'event' && !done && item.location?.trim() ? (
                         <Pressable
@@ -667,11 +699,15 @@ export default function CalendarScreen() {
                           <Navigation color={aura.ink} size={19} strokeWidth={2} />
                         </Pressable>
                       ) : null}
-                      <Icon
-                        color={done ? colors.textMuted : aura.ink}
-                        size={20}
-                        strokeWidth={1.8}
-                      />
+                      {/* The kind's icon is the first thing to go when a block
+                          is only a column wide: the title needs the room. */}
+                      {columns < 3 ? (
+                        <Icon
+                          color={done ? colors.textMuted : aura.ink}
+                          size={20}
+                          strokeWidth={1.8}
+                        />
+                      ) : null}
                     </Pressable>
                   </Entrance>
                 );
@@ -840,7 +876,7 @@ const styles = themed(() =>
      * Where a block sits on the day; its top and height are set at render. The
      * place is on the entrance around the block, so the block rises into it.
      */
-    entrySlot: { position: 'absolute', insetInlineStart: 0, insetInlineEnd: 0 },
+    entrySlot: { position: 'absolute' },
     /**
      * A block on the day. Opaque underneath, unlike the glass rows: the hour
      * lines run behind it, and through a see-through tile they would cross its
@@ -859,7 +895,13 @@ const styles = themed(() =>
       paddingVertical: 6,
       overflow: 'hidden',
     },
-    entryBody: { flex: 1 },
+    /**
+     * A block sharing the time with another: tighter, so the title has room in
+     * a narrow column. `minWidth: 0` on the body lets its text truncate rather
+     * than push the block wider than its column.
+     */
+    entrySplit: { paddingHorizontal: 10, gap: 6, marginHorizontal: 2 },
+    entryBody: { flex: 1, minWidth: 0 },
     entryTitle: { fontSize: 15, ...font(600), color: colors.text },
     entryTime: { fontSize: 13, ...font(500), color: colors.textMuted, marginTop: 1 },
 

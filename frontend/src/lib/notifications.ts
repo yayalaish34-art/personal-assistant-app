@@ -221,6 +221,9 @@ export async function scheduleEventReminder(event: {
 }): Promise<void> {
   if (event.reminderMinutesBefore === null || event.reminderMinutesBefore === undefined) {
     await cancelReminder(event.id);
+    // The "time to leave" buzz only exists alongside an ordinary reminder, so
+    // choosing "no reminder" in the form must take that one down too.
+    await cancelReminder(`leave-${event.id}`);
     return;
   }
   const starts = new Date(event.startsAt).getTime();
@@ -229,9 +232,15 @@ export async function scheduleEventReminder(event: {
   const mins = event.reminderMinutesBefore;
   const loc = event.location?.trim();
 
-  const body = loc
-    ? t('notify.eventBodyLocation', { title: event.title, location: loc, minutes: mins })
-    : t('notify.eventBody', { title: event.title, minutes: mins });
+  // "At start" rings on the minute, so "in 0 min" would read wrong.
+  const body =
+    mins <= 0
+      ? loc
+        ? t('notify.eventBodyLocationNow', { title: event.title, location: loc })
+        : t('notify.eventBodyNow', { title: event.title })
+      : loc
+        ? t('notify.eventBodyLocation', { title: event.title, location: loc, minutes: mins })
+        : t('notify.eventBody', { title: event.title, minutes: mins });
 
   await scheduleReminder({
     rowId: event.id,

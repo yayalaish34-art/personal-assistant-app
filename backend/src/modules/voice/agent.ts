@@ -925,13 +925,32 @@ export const ACTION_TOOLS = [
     function: {
       name: 'check_weather',
       description:
-        "The only source for anything about the weather: never say a forecast, rain or a temperature without calling this first in the same turn — not from memory, not from an earlier day. Fetch the current weather and the next-24h forecast for the user's area. Call this when the user asks about the weather, when an outdoor errand is on the schedule and conditions could matter, or whenever a plan would read differently in rain. Returns temperature, precipitation chance by hour, and a short condition code. Prefer present_weather to show the forecast; use the fetched facts to decide whether to suggest moving an outdoor plan.",
+        "The only source for anything about the weather: never say a forecast, rain or a temperature without calling this first in the same turn — not from memory, not from an earlier day. With no date, place or eventId it fetches the current weather and the next-24h forecast for the user's area (their phone's GPS). When the user asks about the weather for a PLANNED day, place or event — \"what will the weather be at my meeting in Haifa on Tuesday\", \"will it rain tomorrow\", \"weather for Thursday's trip\" — pass `date` (YYYY-MM-DD, resolved from the current date), `hour` if they gave a time, `place` if they named a place, or `eventId` for an agenda event (its saved place, day and start time are used). Then you get that day's forecast and, if the hour is known, the hours around it — never the \"next few hours\". Call this when the user asks about the weather, when an outdoor errand is on the schedule and conditions could matter, or whenever a plan would read differently in rain. Returns temperature, precipitation chance by hour, and a short condition code. Prefer present_weather to show the forecast; use the fetched facts to decide whether to suggest moving an outdoor plan.",
       parameters: {
         type: 'object',
         properties: {
           days: {
             type: 'number',
-            description: 'How many days of forecast to pull. Default 2, max 7.',
+            description: 'How many days of forecast to pull. Default 2, max 7. Ignored when date or eventId is given.',
+          },
+          date: {
+            type: 'string',
+            description:
+              'YYYY-MM-DD: the day the user is asking about (tomorrow, Tuesday, the day of an event). Omit for today / right now. Forecasts reach about 14 days ahead.',
+          },
+          hour: {
+            type: 'number',
+            description: 'Hour of day 0-23 the user cares about (the time of the meeting or outing). Optional.',
+          },
+          place: {
+            type: 'string',
+            description:
+              'A place name exactly as the user said it, in their language (a city, mall or street). Omit to use the phone location.',
+          },
+          eventId: {
+            type: 'string',
+            description:
+              "An id from the agenda: the weather at that event's saved place on its day and at its start time. Wins over date, hour and place.",
           },
         },
         required: [],
@@ -1458,6 +1477,13 @@ const ARG_SCHEMAS = {
   end_of_day: z.object({}),
   check_weather: z.object({
     days: z.number().positive().max(7).optional(),
+    date: z
+      .string()
+      .regex(/^\d{4}-\d{2}-\d{2}$/, 'YYYY-MM-DD')
+      .optional(),
+    hour: z.number().int().min(0).max(23).optional(),
+    place: z.string().max(200).optional(),
+    eventId: z.string().max(200).optional(),
   }),
   replan_remainder: z.object({
     lookAheadDays: z.number().positive().max(7).optional(),
@@ -4153,25 +4179,31 @@ export async function answerCheckWeather(
   args: Record<string, unknown>,
   input: VoiceTurnInput,
 ): Promise<string> {
-  if (!input.location) {
-    return JSON.stringify({
-      ok: false,
-      error: 'No location yet. Ask the user to enable location services, or ask for the city.',
-    });
-  }
+  const target = await resolveWeatherTarget(args, input);
+  if ('refusal' in target) return target.refusal;
+  const { point, placeLabel, date, hour, dayDiff, targeted } = target;
+  const { latitude, longitude } = point;
+  const futureDay = dayDiff > 0;
 
   const days = Math.max(
     1,
     Math.min(7, typeof args.days === 'number' && args.days > 0 ? Math.round(args.days) : 2),
   );
-  const { latitude, longitude } = input.location;
 
-  const url =
-    `https://api.open-meteo.com/v1/forecast?latitude=${latitude.toFixed(4)}&longitude=${longitude.toFixed(4)}` +
-    `&current=temperature_2m,precipitation,weather_code,wind_speed_10m` +
-    `&hourly=temperature_2m,precipitation_probability,weather_code` +
-    `&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max` +
-    `&forecast_days=${days}&timezone=auto`;
+  const hourlyVars = 'temperature_2m,precipitation_probability,weather_code';
+  const dailyVars =
+    'weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max';
+  // A day that is not today is asked for by date: Open-Meteo returns exactly
+  // that day's 24 hours and its daily summary, and no "current" reading — the
+  // weather right now has nothing to say about next Tuesday.
+  const url = futureDay
+    ? `https://api.open-meteo.com/v1/forecast?latitude=${latitude.toFixed(4)}&longitude=${longitude.toFixed(4)}` +
+      `&hourly=${hourlyVars}&daily=${dailyVars}&start_date=${date}&end_date=${date}&timezone=auto`
+    : `https://api.open-meteo.com/v1/forecast?latitude=${latitude.toFixed(4)}&longitude=${longitude.toFixed(4)}` +
+      `&current=temperature_2m,precipitation,weather_code,wind_speed_10m` +
+      `&hourly=${hourlyVars}` +
+      `&daily=${dailyVars}` +
+      `&forecast_days=${days}&timezone=auto`;
 
   try {
     const controller = new AbortController();
@@ -4203,6 +4235,68 @@ export async function answerCheckWeather(
         precipitation_probability_max: number[];
       };
     };
+
+    const dailyOut = (data.daily?.time ?? []).map((d, i) => ({
+      date: d,
+      high: Math.round(data.daily!.temperature_2m_max[i] ?? 0),
+      low: Math.round(data.daily!.temperature_2m_min[i] ?? 0),
+      rainPct: data.daily!.precipitation_probability_max[i] ?? 0,
+      summary: weatherCodeLabel(data.daily!.weather_code[i] ?? 0),
+    }));
+
+    // The hours around the one the user cares about, on the day asked about:
+    // two before to three after, which covers getting there and being there.
+    const aroundHour =
+      hour === null || !data.hourly
+        ? []
+        : data.hourly.time
+            .map((t, i) => ({
+              t,
+              tempC: data.hourly!.temperature_2m[i],
+              pop: data.hourly!.precipitation_probability[i] ?? 0,
+              code: data.hourly!.weather_code[i] ?? 0,
+            }))
+            .filter((h) => {
+              if (!h.t.startsWith(date)) return false;
+              const hh = Number(h.t.slice(11, 13));
+              return hh >= hour - 2 && hh <= hour + 3;
+            })
+            .map((h) => ({
+              hour: h.t.slice(11, 16),
+              tempC: Math.round(h.tempC ?? 0),
+              rainPct: h.pop,
+              summary: weatherCodeLabel(h.code),
+            }));
+
+    const dayLabel = describeWeatherDay(date, dayDiff);
+    const where = placeLabel ? ` in ${placeLabel}` : '';
+    const presentHint = `Use present_weather for the forecast rendering${
+      placeLabel ? ` (location "${placeLabel}")` : ''
+    }${futureDay ? ` with ONE days entry for that day only` : ''}. Say conditions naturally ("hot and clear until the evening, then a chance of rain"), not with raw numbers.`;
+
+    if (futureDay) {
+      if (dailyOut.length === 0) {
+        return JSON.stringify({
+          ok: false,
+          error: `No forecast came back for ${dayLabel}${where}. Do not invent conditions.`,
+          instruction: `Say plainly that you could not get the forecast for ${dayLabel}${where}; offer to try again.`,
+        });
+      }
+      return JSON.stringify({
+        ok: true,
+        date,
+        dayLabel,
+        ...(placeLabel ? { place: placeLabel } : {}),
+        ...(hour !== null ? { atHour: `${String(hour).padStart(2, '0')}:00`, aroundHour } : {}),
+        days: dailyOut,
+        instruction:
+          `This is the forecast for ${dayLabel}${where} — NOT for right now and NOT for the next few hours. ` +
+          `Talk about that day${hour !== null ? `, and about around ${String(hour).padStart(2, '0')}:00 when it matters` : ''}; ` +
+          `never say "in the next few hours", "right now" or "today". ` +
+          `If something outdoors is planned for that day and the rain chance is high, offer to move it or suggest preparing. ` +
+          presentHint,
+      });
+    }
 
     // Peek the next 12 hours' precipitation probability — if any slot is high,
     // the model should know when to warn the user.
@@ -4237,13 +4331,9 @@ export async function answerCheckWeather(
         rainPct: h.pop,
         summary: weatherCodeLabel(h.code),
       })),
-      days: (data.daily?.time ?? []).map((d, i) => ({
-        date: d,
-        high: Math.round(data.daily!.temperature_2m_max[i] ?? 0),
-        low: Math.round(data.daily!.temperature_2m_min[i] ?? 0),
-        rainPct: data.daily!.precipitation_probability_max[i] ?? 0,
-        summary: weatherCodeLabel(data.daily!.weather_code[i] ?? 0),
-      })),
+      ...(placeLabel && targeted ? { place: placeLabel } : {}),
+      ...(hour !== null ? { atHour: `${String(hour).padStart(2, '0')}:00`, aroundHour } : {}),
+      days: dailyOut,
       ...(willRain
         ? {
             rainWindow: {
@@ -4254,8 +4344,9 @@ export async function answerCheckWeather(
             },
           }
         : {}),
-      instruction:
-        'Use present_weather for the forecast rendering. Say conditions naturally ("hot and clear until the evening, then a chance of rain"), not with raw numbers.',
+      instruction: targeted
+        ? `This is today's weather${where}. ${presentHint}`
+        : 'Use present_weather for the forecast rendering. Say conditions naturally ("hot and clear until the evening, then a chance of rain"), not with raw numbers.',
     });
   } catch (err) {
     logger.warn({ err: String(err) }, 'open-meteo lookup failed');
@@ -4264,6 +4355,152 @@ export async function answerCheckWeather(
       error: 'Weather lookup failed. Carry on without it.',
     });
   }
+}
+
+/** How far ahead a day's forecast is offered. Open-Meteo goes to 16; the last days are guesses. */
+const WEATHER_MAX_AHEAD_DAYS = 14;
+
+/** Whole days from one YYYY-MM-DD to another (negative when `to` is earlier). */
+function daysBetweenDates(from: string, to: string): number {
+  return Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000);
+}
+
+/** "Tuesday 2026-12-01", with "tomorrow, " in front when it is. */
+function describeWeatherDay(date: string, dayDiff: number): string {
+  const weekday = new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', weekday: 'long' }).format(
+    new Date(`${date}T12:00:00Z`),
+  );
+  if (dayDiff === 0) return `today (${weekday} ${date})`;
+  if (dayDiff === 1) return `tomorrow (${weekday} ${date})`;
+  return `${weekday} ${date}`;
+}
+
+/** The local hour (0-23) an ISO timestamp falls in, or null. */
+function localHourOf(iso: string, timezone: string): number | null {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  const h = Number(
+    new Intl.DateTimeFormat('en-GB', { timeZone: timezone, hour: '2-digit', hourCycle: 'h23' }).format(d),
+  );
+  return Number.isFinite(h) ? h : null;
+}
+
+interface WeatherTarget {
+  point: Point;
+  placeLabel: string | null;
+  /** The day asked about, YYYY-MM-DD. */
+  date: string;
+  hour: number | null;
+  /** 0 for today. Never negative or past the horizon. */
+  dayDiff: number;
+  /** The user named a day, place, hour or event — as opposed to "the weather". */
+  targeted: boolean;
+}
+
+/**
+ * Where and when a weather question is about. Event beats place beats the
+ * phone's GPS; an event's day beats the date argument beats today.
+ */
+async function resolveWeatherTarget(
+  args: Record<string, unknown>,
+  input: VoiceTurnInput,
+): Promise<WeatherTarget | { refusal: string }> {
+  const zone = input.timezone;
+  const todayStr = today(zone, input.now.getTime());
+  const fail = (error: string, instruction?: string) => ({
+    refusal: JSON.stringify({ ok: false, error, ...(instruction ? { instruction } : {}) }),
+  });
+
+  const eventId = typeof args.eventId === 'string' ? args.eventId.trim() : '';
+  const placeArg = typeof args.place === 'string' ? args.place.trim() : '';
+  const dateArg = typeof args.date === 'string' ? args.date.trim() : '';
+  const hourArg =
+    typeof args.hour === 'number' && Number.isInteger(args.hour) && args.hour >= 0 && args.hour <= 23
+      ? args.hour
+      : null;
+
+  const event = eventId ? input.snapshot.events.find((e) => e.id === eventId) : undefined;
+  if (eventId && !event) {
+    return fail(
+      `No agenda event has the id "${eventId}".`,
+      'Call check_weather again with the date and the place the user named instead of an eventId.',
+    );
+  }
+
+  let date: string = todayStr;
+  let hour: number | null = hourArg;
+  const eventDay = event ? dayOf(event.startsAt, zone) : null;
+  if (event && eventDay) {
+    date = eventDay;
+    hour = localHourOf(event.startsAt, zone) ?? hourArg;
+  } else if (dateArg) {
+    const parsed = new Date(`${dateArg}T00:00:00Z`);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateArg) || Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== dateArg) {
+      return fail(`"${dateArg}" is not a valid date.`, 'Call again with the date as YYYY-MM-DD.');
+    }
+    date = dateArg;
+  }
+
+  const dayDiff = daysBetweenDates(todayStr, date);
+  if (dayDiff < 0) {
+    return fail(
+      `${date} is in the past.`,
+      'Say that day has already passed; if they meant a coming day, ask which.',
+    );
+  }
+
+  // Where. The event's own place first — saved coordinates, never a second
+  // geocode when the phone already resolved it — then a place the user named,
+  // then wherever the phone is.
+  let point: Point | null = null;
+  let placeLabel: string | null = null;
+  if (event) {
+    const text = event.location?.trim() ?? '';
+    point = eventPoint(event) ?? (text ? await geocode(text) : null);
+    if (point) placeLabel = text || event.title;
+    else if (text && !placeArg) {
+      return fail(
+        `The map could not find "${text}", the place of "${event.title}".`,
+        'Say you could not place that event on the map and ask where it is; then call check_weather again with place.',
+      );
+    }
+  }
+  if (!point && placeArg) {
+    if (latinPlaceInHebrew(placeArg, input)) return { refusal: hebrewPlaceRefusal(placeArg) };
+    point = await geocode(placeArg);
+    if (!point) {
+      return fail(
+        `The map could not find "${placeArg}".`,
+        'Say you could not find that place and ask the user to say it again; give no weather for it.',
+      );
+    }
+    placeLabel = placeArg;
+  }
+  if (!point && input.location) {
+    point = { latitude: input.location.latitude, longitude: input.location.longitude };
+    placeLabel = input.location.city?.trim() || null;
+  }
+  if (!point) {
+    return fail('No location yet. Ask the user to enable location services, or ask for the city.');
+  }
+
+  if (dayDiff > WEATHER_MAX_AHEAD_DAYS) {
+    const where = placeLabel ? ` in ${placeLabel}` : '';
+    return fail(
+      `${date} is ${dayDiff} days away — beyond the ${WEATHER_MAX_AHEAD_DAYS}-day forecast.`,
+      `Say plainly that the forecast for ${describeWeatherDay(date, dayDiff)}${where} is not available that far ahead, ` +
+        'and offer to check again closer to the day. Give no weather for it; do not guess from the season.',
+    );
+  }
+
+  return {
+    point,
+    placeLabel,
+    date,
+    hour,
+    dayDiff,
+    targeted: Boolean(event || placeArg || dateArg || hourArg !== null),
+  };
 }
 
 /**

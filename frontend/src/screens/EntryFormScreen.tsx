@@ -1,5 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
-import { ScrollView, View, Text, TextInput, StyleSheet, Alert, Animated, Easing } from 'react-native';
+import {
+  ScrollView,
+  View,
+  Text,
+  TextInput,
+  StyleSheet,
+  Alert,
+  Animated,
+  Easing,
+  Platform,
+} from 'react-native';
 import {
   Entrance,
   PopIn,
@@ -33,6 +43,7 @@ import {
   nowIso,
   plusHour,
 } from '../lib/tasks';
+import { findOverlap } from '../lib/overlap';
 import type { RootStackParamList } from '../navigation';
 import {
   colors,
@@ -87,6 +98,34 @@ function IconInput({
       />
     </View>
   );
+}
+
+/**
+ * "X is already at that time — save anyway?" as a yes/no the save can await.
+ * The same two-button Alert as delete. On the web, Alert has no buttons to
+ * press, so the browser's own confirm stands in rather than leaving the save
+ * waiting on a dialog that never shows.
+ */
+function askSaveAnyway(titles: string[]): Promise<boolean> {
+  const title = t('form.overlapTitle');
+  const body = t('form.overlapBody', { titles: titles.join(', ') });
+  if (Platform.OS === 'web') {
+    const confirm = (globalThis as { confirm?: (m: string) => boolean }).confirm;
+    return Promise.resolve(confirm ? confirm(`${title}\n\n${body}`) : true);
+  }
+  return new Promise((resolve) => {
+    Alert.alert(
+      title,
+      body,
+      [
+        { text: t('common.cancel'), style: 'cancel', onPress: () => resolve(false) },
+        { text: t('form.saveAnyway'), onPress: () => resolve(true) },
+      ],
+      // Android lets the dialog be dismissed by tapping outside it; that counts
+      // as Cancel rather than leaving the save hanging.
+      { cancelable: true, onDismiss: () => resolve(false) },
+    );
+  });
 }
 
 export default function EntryFormScreen() {
@@ -228,6 +267,23 @@ export default function EntryFormScreen() {
           setSaving(false);
           return;
         }
+        // Something else already in that time is allowed — two things can
+        // share an hour on purpose — but it should never happen by accident,
+        // so ask first. A failed read of the day must not block the save.
+        let clashes: string[] = [];
+        try {
+          const day = await api.agendaForDate(date.trim());
+          clashes = findOverlap(startsAt, endsAt, day.events, editingId, day.tasks);
+        } catch {
+          clashes = [];
+        }
+        if (clashes.length) {
+          const goAhead = await askSaveAnyway(clashes);
+          if (!goAhead) {
+            setSaving(false);
+            return;
+          }
+        }
         if (isEditing) {
           await api.updateEvent(id, { title: title.trim(), note: notes, startsAt, endsAt, updatedAt });
         } else {
@@ -285,7 +341,30 @@ export default function EntryFormScreen() {
     : isTask
       ? t('form.newTask')
       : t('form.newEvent');
-  const cta = isTask ? t('form.createTask') : t('form.createEvent');
+  // Editing saves what is already there, so the button says so rather than
+  // offering to create a second one.
+  const cta = isEditing
+    ? t('form.saveChanges')
+    : isTask
+      ? t('form.createTask')
+      : t('form.createEvent');
+
+  // The end-before-start check, shown while typing so it is not first heard
+  // about on save. Only once both times are whole, valid HH:MM — a half-typed
+  // "1" is not an error yet — and computed the same way save() does, so the
+  // two never disagree. Save still refuses on its own.
+  const endBeforeStart = (() => {
+    if (isTask || !date.trim()) return false;
+    const valid = (s: string) => {
+      const m = /^(\d{1,2}):(\d{2})$/.exec(s.trim());
+      return Boolean(m) && Number(m![1]) <= 23 && Number(m![2]) <= 59;
+    };
+    if (!valid(time) || !valid(endTime)) return false;
+    return (
+      new Date(toUtcIso(date.trim(), endTime.trim())) <=
+      new Date(toUtcIso(date.trim(), time.trim()))
+    );
+  })();
   // The same glyphs Home's counts use for the two kinds, on the same discs —
   // except a task's is the to-do mark rather than the tick, which beside the
   // save disc would read as a second way to save.
@@ -473,6 +552,14 @@ export default function EntryFormScreen() {
                 autoCapitalize="none"
                 autoCorrect={false}
               />
+              {endBeforeStart ? (
+                <Text
+                  style={[styles.fieldError, { textAlign: alignStart() }]}
+                  accessibilityLiveRegion="polite"
+                >
+                  {t('form.badEndTimeBody')}
+                </Text>
+              ) : null}
             </View>
           </Entrance>
         ) : null}
@@ -520,7 +607,7 @@ export default function EntryFormScreen() {
                       active && [styles.priorityTextOn, { color: pc.color }],
                     ]}
                   >
-                    {p}
+                    {t(`form.priority.${p.toLowerCase()}`)}
                   </Text>
                 </Pressable>
               );
@@ -616,6 +703,13 @@ const styles = themed(() =>
 
     rowGap: { flexDirection: 'row', gap: 10, marginBottom: spacing.md },
     fieldGap: { marginBottom: spacing.md },
+    /** A problem with the field above, said right under it, in the delete red. */
+    fieldError: {
+      ...font(500),
+      fontSize: 13,
+      color: colors.danger,
+      marginTop: 6,
+    },
     /** `Field`'s input, with room for a glyph. */
     iconInput: {
       flexDirection: 'row',

@@ -1088,3 +1088,56 @@ Remains: apply the migration on Railway; confirm the learned store with a
 real database; decide with the client whether Google-first nearby (outside
 the quote, see T13 scope note) is approved — cost is $0 inside 5,000
 requests/month and is capped by the daily ceiling.
+
+### T14 — Pre-pilot fixes from the 29.11 QA report
+DONE (local, branch `fix/pre-pilot`, not pushed)
+
+The QA report's 64 findings were checked against the code; these are the ones
+that block testers, plus quick fixes. Finding numbers are the report's.
+
+Voice client (`frontend/src/lib/geminiLive.ts`, `useVoiceSession.ts`,
+`deleteGuard.ts`, new `noiseFilter.ts`, `AssistantScreen.tsx`, `app.json`):
+- 43: leaving the app closes the live session (AppState listener) and coming
+  back reopens it on the same thread. `expo-audio` no longer injects the iOS
+  `audio` background mode or the Android media-playback service. Needs a new
+  EAS build.
+- 15: the mic stops sending while the text box has focus or a draft.
+- 09/10/16/17: the delete guard remembers which ids it held, shows the app's own
+  list on screen, approves only those ids and only on a clear yes. A no, a
+  question or silence never approves. There is no shortcut for a yes to the
+  model's own question; non-deleting calls in a held batch still run.
+- 14: a reply still being spoken is saved when the screen closes or the app leaves.
+- 21/23: a phantom transcript (a short non-Hebrew phrase in Hebrew) is not shown
+  and cannot change data; read and present tools still run.
+- 59: our own rate limit says "too many requests" instead of "out of credits".
+
+Backend agent (`agent.ts`, `schedule.ts`, `availability.ts`, `gemini-live.ts`):
+- 06: event and task times in the past need `confirmedPast` (5-minute grace;
+  date-only tasks are past only once their day is).
+- 56: `plan_recurring_goal` with weekdays but no time asks for the time.
+- 02/03: goal mode places slots inside the window, honouring the period and the
+  new `earliestHour`/`latestHour`.
+- 34: a clash verdict also carries an impossible journey.
+- 47/48/32: savings deadline at 09:00 local (DST-correct); the net excludes
+  future money and other goals' monthly amounts; card text in Hebrew.
+- `budget_alert` card now matches the app's parser (it never rendered).
+- Prompt: noise in another language is ignored; bulk deletes are called and
+  then confirmed, not asked first.
+
+Forms and home (`EntryFormScreen.tsx`, `TodayScreen.tsx`, new `overlap.ts`):
+- 33 "Save changes" in edit mode; 32 priority in Hebrew; 31 neutral description
+  placeholder; 63 inline end-before-start warning; 64 overlap warning on manual
+  save; 60 late tasks after upcoming ones, marked "באיחור"; 42 budget amounts
+  with currency and words.
+
+Tests: new `delete-guard`, `noise-filter`, `overlap`, `past-time`,
+`recurring-goal`, `clash-travel`, `savings-goal`. 19 DB-free files, 244 passed.
+The DB-dependent files were not run (no local Postgres). `npx tsc --noEmit`
+passes in backend and frontend.
+
+Remains: EAS build and the device checklist (mic indicator after Home, typing,
+the delete flow, leaving mid-reply, the original long message, the edit form);
+check Railway logs for what the 29.11 "credits" message was.
+Deferred to the pilot: recurrence model, budget/planned payments, event
+location and reminder in the form, overlapping events layout, time picker,
+weather by date, travel from a chosen origin.

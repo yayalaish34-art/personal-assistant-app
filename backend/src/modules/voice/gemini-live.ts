@@ -83,6 +83,8 @@ export const LIVE_RULES: string[] = [
   '  propose the days and times in words and ask before preparing anything.',
   '- When a meeting does not fit (a clash, or travel that cannot be made), say so',
   '  plainly — it was NOT booked — and offer the other times.',
+  '- "Delete two events" without naming them is not a request to choose two',
+  '  yourself: ask from when (this week, next week, a day) or show the delete list.',
   '- "I want to delete…" without naming exactly what: call present_delete_picker',
   '  at once (tasks unless they said otherwise). Never ask "which ones?" in words.',
   '- Deleting entries the user named: call the deletions; the app shows exactly',

@@ -39,15 +39,6 @@ export function useKeyboardLift(onShow?: () => void, enabled = true): number {
       const show = Keyboard.addListener('keyboardDidShow', (e) => {
         const shrunk = Math.max(before - Dimensions.get('window').height, 0);
         const next = Math.max(e.endCoordinates.height - shrunk, 0);
-        if (__DEV__) {
-          console.log('[keyboard]', JSON.stringify({
-            kb: e.endCoordinates,
-            windowBefore: before,
-            windowNow: Dimensions.get('window').height,
-            screen: Dimensions.get('screen').height,
-            lift: next,
-          }));
-        }
         LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
         setLift(next);
         onShowRef.current?.();

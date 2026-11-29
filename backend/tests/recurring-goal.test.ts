@@ -103,3 +103,25 @@ describe('goal mode places the slot inside the window', () => {
     expect(result.proposed).toEqual([]);
   });
 });
+
+describe('a count of sessions from a named day, with rest between', () => {
+  /** Local YYYY-MM-DD of an instant. */
+  const day = (iso: string) => new Intl.DateTimeFormat('en-CA', { timeZone: ZONE }).format(new Date(iso));
+  const days = (actions: VoiceAction[]) =>
+    actions.map((a) => day(String(a.arguments.startsAt))).sort();
+
+  it('starts on the day they said, not today', async () => {
+    // Today is Wed 29 Jul; "from Saturday" is 1 Aug.
+    const { actions } = await plan({ title: 'אימון', timesPerWeek: 3, startDate: '2026-08-01' });
+    expect(actions.length).toBeGreaterThan(0);
+    for (const d of days(actions)) expect(d >= '2026-08-01').toBe(true);
+  });
+
+  it('leaves a rest day between sessions when the week has room', async () => {
+    const { actions } = await plan({ title: 'אימון', timesPerWeek: 3, startDate: '2026-08-01' });
+    const list = days(actions);
+    expect(list).toHaveLength(3);
+    const n = (d: string) => Date.parse(`${d}T12:00:00Z`) / 86_400_000;
+    for (let i = 1; i < list.length; i++) expect(n(list[i]!) - n(list[i - 1]!)).toBeGreaterThanOrEqual(2);
+  });
+});

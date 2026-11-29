@@ -52,10 +52,19 @@ const YES = /^\s*(כן|בטח|בסדר|נכון|סגור|יאללה|אוקיי|�
 const NO =
   /(^|[\s.,!?])(לא|אל|עזבי|עזוב|עזבו|בטלי|בטל|תבטלי|רגע|no|nope|don'?t|cancel|stop|wait)(?=$|[\s.,!?])/i;
 
-/** A clear yes at the start of what was said, with no "no" anywhere in it. */
+/**
+ * Words of agreement anywhere in what was said — "אני מאשר", "סבבה, תשמרי",
+ * "go ahead". Asking the user to say exactly "yes" after they said "I
+ * approve" was absurd. Hebrew letters are not word characters to `\b`, so
+ * the edges are spelled out, and a word may carry a prefix (ו/ש/ה).
+ */
+const AGREE =
+  /(^|[\s.,!?])[ושה]?(כן|בטח|בסדר|נכון|סגור|יאללה|אוקיי|אוקי|סבבה|מאשר|מאשרת|מאשרים|מאושר|אשר|אשרי|תאשר|תאשרי|אישור|שמור|שמרי|תשמור|תשמרי|קדימה|בדיוק|מעולה|מצוין|טוב|לגמרי|ברור|תעשי|תעשה|בצע|בצעי|תבצעי|yes|yeah|yep|sure|ok|okay|approve|approved|confirm|go ahead|do it|save)(?=$|[\s.,!?])/i;
+
+/** Agreement in what was said, and no "no" anywhere in it. */
 export function isClearYes(words: string): boolean {
   const w = words.trim();
-  return YES.test(w) && !NO.test(w);
+  return AGREE.test(w) && !NO.test(w);
 }
 
 type Call = { name: string; args?: Record<string, unknown> };

@@ -375,7 +375,30 @@ export default function AssistantScreen() {
    * Android resizes the window on its own and only the focus is needed.
    */
   const [focused, setFocused] = useState(false);
-  const typing = keyboardLift > 0 || focused;
+  const { height: windowHeight } = useWindowDimensions();
+  /**
+   * Android, drawn edge to edge, neither shrinks the window for the keyboard
+   * nor — with nothing re-laid out — tells React Native it is up, so the
+   * measured lift stays 0 and the text box sat under the keys. When the box
+   * has focus and no keyboard was reported, it is lifted by a typical
+   * keyboard's height; a real measurement, when one comes, wins. (The next
+   * native build also pans the window itself — app.json — which only moves
+   * a field that is still covered.)
+   */
+  const [guessLift, setGuessLift] = useState(0);
+  useEffect(() => {
+    if (Platform.OS !== 'android' || !focused) {
+      setGuessLift(0);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setGuessLift(Math.round(windowHeight * 0.4));
+      scrollRef.current?.scrollToEnd({ animated: true });
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [focused, windowHeight]);
+  const lift = keyboardLift > 0 ? keyboardLift : guessLift;
+  const typing = lift > 0 || focused;
   // The mic stops sending while the text box is in use or holds a draft. A
   // phone held to type hears the room, and that was taken for the user
   // talking — a second request arriving while the first was being typed.
@@ -1183,7 +1206,7 @@ export default function AssistantScreen() {
           // With the keyboard up the composer rides just above it; the
           // home-indicator inset is under the keys then and does not count.
           paddingBottom:
-            keyboardLift > 0 ? keyboardLift + spacing.sm : Math.max(insets.bottom, spacing.md),
+            lift > 0 ? lift + spacing.sm : Math.max(insets.bottom, spacing.md),
           direction: rtl ? 'rtl' : 'ltr',
         },
       ]}

@@ -125,3 +125,106 @@ describe('a count of sessions from a named day, with rest between', () => {
     for (let i = 1; i < list.length; i++) expect(n(list[i]!) - n(list[i - 1]!)).toBeGreaterThanOrEqual(2);
   });
 });
+
+describe('a repeating series (specific mode)', () => {
+  const day = (iso: string) => new Intl.DateTimeFormat('en-CA', { timeZone: ZONE }).format(new Date(iso));
+  async function planAt(now: string, args: Record<string, unknown>) {
+    const actions: VoiceAction[] = [];
+    const result = JSON.parse(
+      await answerPlanRecurringGoal(args, { ...input(), now: new Date(now) }, actions),
+    );
+    return { result, actions };
+  }
+
+  it('makes a permanent weekly plan 12 weeks long, every action carrying the series', async () => {
+    const { result, actions } = await plan({
+      title: 'אימון',
+      weekdays: ['tuesday', 'thursday', 'saturday'],
+      timeOfDay: '19:00',
+    });
+    // 12 weeks x 3 days; not 2 weeks.
+    expect(actions.length).toBeGreaterThanOrEqual(35);
+    expect(actions.length).toBeLessThanOrEqual(37);
+    const ids = new Set(actions.map((a) => a.arguments.seriesId));
+    expect(ids.size).toBe(1);
+    expect(typeof [...ids][0]).toBe('string');
+    for (const a of actions) {
+      expect(a.tool).toBe('create_event');
+      expect(a.arguments.recurrence).toEqual({
+        freq: 'weekly',
+        byWeekday: [2, 4, 6],
+        time: '19:00',
+        durationMinutes: 60,
+      });
+      expect(clock(String(a.arguments.startsAt))).toBe('19:00');
+    }
+    const days = actions.map((a) => day(String(a.arguments.startsAt)));
+    expect(new Set(days).size).toBe(days.length);
+    expect(result.series).toBe(true);
+    expect(result.ongoing).toBe(true);
+    expect(result.repeats).toContain('Tuesday, Thursday and Saturday at 19:00');
+    expect(result.repeats).toContain('ongoing');
+    expect(result.instruction).toContain('NOT saved yet');
+  });
+
+  it('weeksAhead only caps how much is made at once', async () => {
+    const { actions } = await plan({ title: 'אימון', weekdays: ['monday'], timeOfDay: '08:00', weeksAhead: 3 });
+    expect(actions.length).toBeLessThanOrEqual(3);
+    expect(actions.length).toBeGreaterThanOrEqual(2);
+    expect(actions[0]!.arguments.recurrence).toMatchObject({ freq: 'weekly' });
+  });
+
+  it('stops at an end date when the user gave one', async () => {
+    const { result, actions } = await plan({
+      title: 'אימון',
+      weekdays: ['friday'],
+      timeOfDay: '09:00',
+      untilDate: '2026-08-14',
+    });
+    expect(actions.map((a) => day(String(a.arguments.startsAt)))).toEqual(['2026-07-31', '2026-08-07', '2026-08-14']);
+    expect((actions[0]!.arguments.recurrence as Record<string, unknown>).until).toBe('2026-08-14');
+    expect(result.ongoing).toBe(false);
+  });
+
+  it('monthDay 10 on the 29th starts next month, on the 10th', async () => {
+    const { result, actions } = await planAt('2026-07-29T11:00:00Z', {
+      title: 'שכר דירה',
+      monthDay: 10,
+      timeOfDay: '09:00',
+    });
+    const days = actions.map((a) => day(String(a.arguments.startsAt)));
+    expect(days[0]).toBe('2026-08-10');
+    expect(days).toHaveLength(12);
+    expect(days[11]).toBe('2027-07-10');
+    expect(new Set(actions.map((a) => a.arguments.seriesId)).size).toBe(1);
+    expect(actions[0]!.arguments.recurrence).toEqual({
+      freq: 'monthly',
+      byMonthDay: 10,
+      time: '09:00',
+      durationMinutes: 60,
+    });
+    expect(result.repeats).toBe('every 10th of the month at 09:00, ongoing');
+  });
+
+  it('monthDay 30 on the 5th starts this month', async () => {
+    const { actions } = await planAt('2026-07-05T11:00:00Z', { title: 'שכר דירה', monthDay: 30, timeOfDay: '09:00' });
+    const days = actions.map((a) => day(String(a.arguments.startsAt)));
+    expect(days[0]).toBe('2026-07-30');
+    // February has no 30th: its last day.
+    expect(days).toContain('2027-02-28');
+    for (const a of actions) expect(clock(String(a.arguments.startsAt))).toBe('09:00');
+  });
+
+  it('a monthly day whose time already passed today starts next month', async () => {
+    // 10 Jul 2026, 13:00 Jerusalem; 09:00 on the 10th is gone.
+    const { actions } = await planAt('2026-07-10T10:00:00Z', { title: 'שכר דירה', monthDay: 10, timeOfDay: '09:00' });
+    expect(day(String(actions[0]!.arguments.startsAt))).toBe('2026-08-10');
+  });
+
+  it('asks for the time when only a day of the month is given', async () => {
+    const { result, actions } = await plan({ title: 'שכר דירה', monthDay: 10 });
+    expect(actions).toHaveLength(0);
+    expect(result.needsTime).toBe(true);
+    expect(result.instruction).toContain('monthDay');
+  });
+});

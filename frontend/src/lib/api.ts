@@ -8,10 +8,21 @@ import {
   scheduleTaskReminder,
 } from './notifications';
 import { guessCategory, HISTORY_CAP, normalizeName, type ShoppingHistory } from './shopping';
-import { missingRecurring, type Budgets } from './finance';
+import { missingRecurring, type Budgets, type MonthBudgets } from './finance';
 import { getVoiceLanguage } from './i18n';
 
 import { resolvePlacePoint } from './places';
+import {
+  applyDefPatch,
+  dayKey,
+  planSeriesDelete,
+  planSeriesEdit,
+  planTopUp,
+  type EventEdit,
+  type Recurrence,
+  type SeriesDef,
+  type SeriesScope,
+} from './series';
 
 let geofenceRefresh: (() => void) | null = null;
 function triggerGeofenceRefresh() {
@@ -46,7 +57,14 @@ const KEYS = {
   shopHistory: '@pa/shopHistory',
   priceFactor: '@pa/priceFactor',
   budgets: '@pa/budgets',
+  // The overall budget per month, `{ 'YYYY-MM': amount }`. Its own key: the
+  // `budgets` object above is a limit per expense category and is iterated as
+  // such everywhere, so a total filed under a made-up category would leak into
+  // every category list — and it could not be per month.
+  monthBudgets: '@pa/monthBudgets',
   chat: '@pa/chat',
+  /** Repeating events: one definition per series (see lib/series.ts). */
+  series: '@pa/series',
   user: '@pa/user',
   seeded: '@pa/seeded',
   seededWeek: '@pa/seededWeek',
@@ -136,6 +154,10 @@ export type Event = {
   /** When the user marked the event as finished, if before the planned end. */
   endedAt: string | null;
   reminderMinutesBefore: number | null;
+  /** Set on every occurrence of a repeating event; they share one id. */
+  seriesId?: string;
+  /** How the series repeats — a copy on each occurrence, so it can be shown without a lookup. */
+  recurrence?: Recurrence;
   createdAt: string;
   updatedAt: string;
   deletedAt: string | null;
@@ -207,8 +229,17 @@ export type MoneyEntry = {
   description: string;
   /** Always positive. `kind` decides which way it counts. */
   amount: number;
-  /** Local YYYY-MM-DD, matching how the rest of the app writes plain dates. */
+  /**
+   * Local YYYY-MM-DD, matching how the rest of the app writes plain dates.
+   * The day it was paid — or, for a planned entry, the day it is due.
+   */
   date: string;
+  /**
+   * 'planned' = due on `date` and not paid yet: it counts against the month's
+   * budget but is not spent, and is left out of every total. Missing = paid,
+   * so everything stored before this field existed reads exactly as it did.
+   */
+  status?: 'paid' | 'planned';
   category: IncomeCategory | ExpenseCategory | null;
   /** Repeats on the same day every month (rent, salary, subscriptions). */
   recurring?: boolean;
@@ -850,9 +881,10 @@ async function forgetPurchase(item: ShoppingItem): Promise<void> {
  * If the place was edited while the lookup was in flight, the stale answer
  * is dropped.
  */
-async function ensureEventCoords(id: string): Promise<void> {
+async function ensureEventCoords(ids: string[]): Promise<void> {
   try {
-    const before = (await readList<Event>(KEYS.events)).find((r) => r.id === id);
+    // Rows that share a place (a series) are looked up once, by the first.
+    const before = (await readList<Event>(KEYS.events)).find((r) => r.id === ids[0]);
     const text = before?.location?.trim();
     if (!before || !text) return;
     if (typeof before.locationLat === 'number' && typeof before.locationLng === 'number') return;
@@ -860,22 +892,450 @@ async function ensureEventCoords(id: string): Promise<void> {
     const point = await resolvePlacePoint(text, getVoiceLanguage());
     if (!point) return;
 
-    const rows = await readList<Event>(KEYS.events);
-    const i = rows.findIndex((r) => r.id === id);
-    if (i === -1 || rows[i].location?.trim() !== text) return;
-    // Derived data, not an edit: `updatedAt` stays where the user left it.
-    rows[i] = {
-      ...rows[i],
-      locationLat: point.latitude,
-      locationLng: point.longitude,
-      locationPlaceId: point.placeId,
-    };
-    await writeList(KEYS.events, rows);
-    void scheduleEventReminder(rows[i]);
-    triggerGeofenceRefresh();
+    await withEventLock(async () => {
+      const rows = await readList<Event>(KEYS.events);
+      const touched: Event[] = [];
+      rows.forEach((r, i) => {
+        if (!ids.includes(r.id) || r.location?.trim() !== text) return;
+        // Derived data, not an edit: `updatedAt` stays where the user left it.
+        rows[i] = {
+          ...r,
+          locationLat: point.latitude,
+          locationLng: point.longitude,
+          locationPlaceId: point.placeId,
+        };
+        touched.push(rows[i]);
+      });
+      if (touched.length === 0) return;
+      await writeList(KEYS.events, rows);
+      for (const e of touched) remind(e);
+      triggerGeofenceRefresh();
+    });
   } catch {
     /* best effort — the text is still there for every fallback */
   }
+}
+
+// ── Repeating events ────────────────────────────────────────────────────────
+//
+// Occurrences are ordinary event rows; the series store (`@pa/series`) holds
+// the definitions that say how far ahead they have been made. See lib/series.ts.
+
+/**
+ * Event writes are read-modify-write on one list, and the top-up now writes in
+ * the background, so they take turns rather than overwrite each other.
+ */
+let eventChain: Promise<unknown> = Promise.resolve();
+function withEventLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = eventChain.then(() => fn());
+  eventChain = run.catch(() => undefined);
+  return run;
+}
+
+/**
+ * Occurrences further out than this get their reminder later (the top-up
+ * schedules them as they come into range): a phone only keeps a few dozen
+ * pending notifications, and a 12-week series would use them all.
+ */
+const SERIES_REMINDER_DAYS = 14;
+
+/** Rings the reminder, unless it is a far-off occurrence of a series. */
+function remind(e: Event): void {
+  if (e.seriesId && Date.parse(e.startsAt) > Date.now() + SERIES_REMINDER_DAYS * 86_400_000) return;
+  void scheduleEventReminder(e);
+}
+
+/** One row with a patch put on it. A new place means the old coordinates are stale. */
+function patchEventRow(
+  row: Event,
+  patch: EventEdit & { updatedAt?: string },
+): { row: Event; placeChanged: boolean } {
+  const placeChanged =
+    patch.location !== undefined &&
+    (patch.location ?? '').trim().toLowerCase() !== (row.location ?? '').trim().toLowerCase();
+  return {
+    placeChanged,
+    row: {
+      ...row,
+      ...patch,
+      ...(placeChanged ? { locationLat: null, locationLng: null, locationPlaceId: null } : {}),
+      updatedAt: patch.updatedAt ?? nowIso(),
+    },
+  };
+}
+
+const maxDay = (a: string, b: string) => (a > b ? a : b);
+
+/** Creates or extends a series definition so it covers `through`. */
+function upsertDef(defs: SeriesDef[], seed: Omit<SeriesDef, 'generatedThrough'>, through: string): SeriesDef[] {
+  const i = defs.findIndex((d) => d.id === seed.id);
+  if (i === -1) return [...defs, { ...seed, generatedThrough: through }];
+  const next = [...defs];
+  next[i] = { ...defs[i], generatedThrough: maxDay(defs[i].generatedThrough, through) };
+  return next;
+}
+
+let topUpAt = 0;
+let topUpRun: Promise<void> | null = null;
+/** At most this often, and once per launch: nobody's series run dry between. */
+const TOP_UP_EVERY_MS = 6 * 60 * 60 * 1000;
+
+async function topUpSeriesNow(): Promise<void> {
+  const created: Event[] = [];
+  await withEventLock(async () => {
+    const [defs, rows] = await Promise.all([readList<SeriesDef>(KEYS.series), readList<Event>(KEYS.events)]);
+    if (defs.length === 0 && !rows.some((r) => r.seriesId)) return;
+    const plan = planTopUp(defs, rows, dayKey(new Date()));
+    const stamp = nowIso();
+    for (const o of plan.create) {
+      // A place already looked up on a sibling is not looked up again.
+      const sibling = rows.find((r) => r.seriesId === o.seriesId && typeof r.locationLat === 'number');
+      created.push({
+        id: uuid(),
+        title: o.def.title,
+        note: o.def.note,
+        location: o.def.location,
+        ...(sibling && sibling.location === o.def.location
+          ? {
+              locationLat: sibling.locationLat,
+              locationLng: sibling.locationLng,
+              locationPlaceId: sibling.locationPlaceId,
+            }
+          : {}),
+        startsAt: o.startsAt,
+        endsAt: o.endsAt,
+        endedAt: null,
+        reminderMinutesBefore: o.def.reminderMinutesBefore,
+        seriesId: o.seriesId,
+        recurrence: o.def.recurrence,
+        createdAt: stamp,
+        updatedAt: stamp,
+        deletedAt: null,
+      });
+    }
+    if (created.length > 0) await writeList(KEYS.events, [...created, ...rows]);
+    if (JSON.stringify(plan.defs) !== JSON.stringify(defs)) await writeList(KEYS.series, plan.defs);
+  });
+  // Reminders for whatever has come into range, new rows and old alike.
+  const soon = Date.now() + SERIES_REMINDER_DAYS * 86_400_000;
+  const rows = await readList<Event>(KEYS.events);
+  for (const e of rows) {
+    const at = Date.parse(e.startsAt);
+    if (e.seriesId && !e.deletedAt && at > Date.now() && at <= soon) void scheduleEventReminder(e);
+  }
+  if (created.length > 0) {
+    triggerGeofenceRefresh();
+    const needCoords = created.filter((e) => e.location && typeof e.locationLat !== 'number');
+    if (needCoords.length > 0) void ensureEventCoords(needCoords.map((e) => e.id));
+  }
+}
+
+/** Keeps every series made far enough ahead. Cheap to call: it runs once in a while. */
+function ensureSeriesFresh(): Promise<void> {
+  if (topUpRun) return topUpRun;
+  if (Date.now() - topUpAt < TOP_UP_EVERY_MS) return Promise.resolve();
+  topUpRun = topUpSeriesNow()
+    .catch(() => {
+      /* best effort: the next launch tries again */
+    })
+    .finally(() => {
+      topUpAt = Date.now();
+      topUpRun = null;
+    });
+  return topUpRun;
+}
+
+async function createEventRow(e: {
+  id: string;
+  title: string;
+  note?: string;
+  location?: string;
+  startsAt: string;
+  endsAt?: string;
+  reminderMinutesBefore?: number | null;
+  /** Set to make this one occurrence of a series (`createEventSeries` is the usual way). */
+  seriesId?: string;
+  recurrence?: Recurrence;
+  updatedAt: string;
+}): Promise<Event> {
+  return withEventLock(async () => {
+    const rows = await readList<Event>(KEYS.events);
+    const existing = rows.find((r) => r.id === e.id);
+    if (existing) return existing;
+
+    const event: Event = {
+      id: e.id,
+      title: e.title,
+      note: e.note ?? null,
+      location: e.location ?? null,
+      startsAt: e.startsAt,
+      // Default duration matches what the old backend applied.
+      endsAt: e.endsAt ?? new Date(new Date(e.startsAt).getTime() + 60 * 60 * 1000).toISOString(),
+      endedAt: null,
+      reminderMinutesBefore: e.reminderMinutesBefore ?? null,
+      ...(e.seriesId && e.recurrence ? { seriesId: e.seriesId, recurrence: e.recurrence } : {}),
+      createdAt: nowIso(),
+      updatedAt: e.updatedAt,
+      deletedAt: null,
+    };
+    await writeList(KEYS.events, [event, ...rows]);
+    remind(event);
+    triggerGeofenceRefresh();
+    void ensureEventCoords([event.id]);
+    return event;
+  });
+}
+
+async function updateEventRow(
+  id: string,
+  patch: EventEdit & { updatedAt?: string },
+): Promise<Event> {
+  return withEventLock(async () => {
+    const rows = await readList<Event>(KEYS.events);
+    const i = rows.findIndex((r) => r.id === id);
+    if (i === -1) throw new ApiError(404, 'NOT_FOUND', 'Event not found');
+    // A new place means the old coordinates describe somewhere else. Moving
+    // only the time keeps them, so a re-time never costs a lookup.
+    const { row, placeChanged } = patchEventRow(rows[i], patch);
+    rows[i] = row;
+    await writeList(KEYS.events, rows);
+    remind(row);
+    triggerGeofenceRefresh();
+    if (placeChanged) void ensureEventCoords([id]);
+    return row;
+  });
+}
+
+async function deleteEventRow(id: string): Promise<void> {
+  await withEventLock(async () => {
+    const rows = await readList<Event>(KEYS.events);
+    await writeList(
+      KEYS.events,
+      rows.filter((r) => r.id !== id),
+    );
+  });
+  void cancelReminder(id);
+  void cancelReminder(`leave-${id}`);
+}
+
+/**
+ * Saves a repeating event: every occurrence as its own row, plus the series
+ * definition that lets the top-up carry it on. Idempotent on the occurrence's
+ * date, so a replay adds nothing twice.
+ */
+async function createEventSeries(s: {
+  seriesId: string;
+  title: string;
+  note?: string | null;
+  location?: string | null;
+  reminderMinutesBefore: number | null;
+  recurrence: Recurrence;
+  occurrences: Array<{ id: string; startsAt: string; endsAt?: string }>;
+  updatedAt: string;
+}): Promise<Event[]> {
+  const created: Event[] = [];
+  await withEventLock(async () => {
+    const [rows, defs] = await Promise.all([readList<Event>(KEYS.events), readList<SeriesDef>(KEYS.series)]);
+    const haveDays = new Set(
+      rows.filter((r) => r.seriesId === s.seriesId && !r.deletedAt).map((r) => dayKey(new Date(r.startsAt))),
+    );
+    const haveIds = new Set(rows.map((r) => r.id));
+    let through = '';
+    for (const o of s.occurrences) {
+      const day = dayKey(new Date(o.startsAt));
+      through = maxDay(through, day);
+      if (haveIds.has(o.id) || haveDays.has(day)) continue;
+      haveDays.add(day);
+      created.push({
+        id: o.id,
+        title: s.title,
+        note: s.note ?? null,
+        location: s.location ?? null,
+        startsAt: o.startsAt,
+        endsAt:
+          o.endsAt ?? new Date(Date.parse(o.startsAt) + s.recurrence.durationMinutes * 60_000).toISOString(),
+        endedAt: null,
+        reminderMinutesBefore: s.reminderMinutesBefore,
+        seriesId: s.seriesId,
+        recurrence: s.recurrence,
+        createdAt: nowIso(),
+        updatedAt: s.updatedAt,
+        deletedAt: null,
+      });
+    }
+    if (created.length === 0) return;
+    await writeList(KEYS.events, [...created, ...rows]);
+    await writeList(
+      KEYS.series,
+      upsertDef(
+        defs,
+        {
+          id: s.seriesId,
+          title: s.title,
+          note: s.note ?? null,
+          location: s.location ?? null,
+          reminderMinutesBefore: s.reminderMinutesBefore,
+          recurrence: s.recurrence,
+        },
+        through,
+      ),
+    );
+  });
+  for (const e of created) remind(e);
+  if (created.length > 0) {
+    triggerGeofenceRefresh();
+    if (created[0].location) void ensureEventCoords(created.map((e) => e.id));
+  }
+  return created;
+}
+
+/**
+ * An edit of a repeating event's occurrences. `one` is the plain update; the
+ * others carry only what changed to the rest (see `planSeriesEdit`) and bring
+ * the series definition along, so what is made later follows the change.
+ * Returns what was there before, for undo.
+ */
+async function updateEventScoped(
+  id: string,
+  patch: EventEdit & { updatedAt?: string },
+  scope: SeriesScope,
+): Promise<{ before: Event[]; after: Event[] }> {
+  const first = (await readList<Event>(KEYS.events)).find((r) => r.id === id);
+  if (!first) throw new ApiError(404, 'NOT_FOUND', 'Event not found');
+  if (scope === 'one' || !first.seriesId) {
+    return { before: [first], after: [await updateEventRow(id, patch)] };
+  }
+
+  const before: Event[] = [];
+  const after: Event[] = [];
+  const moved: string[] = [];
+  const placeChanged: string[] = [];
+  await withEventLock(async () => {
+    const [rows, defs] = await Promise.all([readList<Event>(KEYS.events), readList<SeriesDef>(KEYS.series)]);
+    const anchor = rows.find((r) => r.id === id);
+    if (!anchor) throw new ApiError(404, 'NOT_FOUND', 'Event not found');
+    const { updates, defPatch } = planSeriesEdit(rows, anchor, patch, scope);
+    const stamp = patch.updatedAt ?? nowIso();
+    for (const u of updates) {
+      const i = rows.findIndex((r) => r.id === u.id);
+      if (i === -1) continue;
+      before.push(rows[i]);
+      const res = patchEventRow(rows[i], { ...u.patch, updatedAt: stamp });
+      rows[i] = res.row;
+      after.push(res.row);
+      if (res.placeChanged) placeChanged.push(u.id);
+      if (u.patch.startsAt) moved.push(u.id);
+    }
+    // The copy each occurrence carries should say what the series now does.
+    if (defPatch.time !== undefined || defPatch.durationMinutes !== undefined) {
+      rows.forEach((r, k) => {
+        if (r.seriesId !== anchor.seriesId || !r.recurrence) return;
+        rows[k] = {
+          ...r,
+          recurrence: {
+            ...r.recurrence,
+            ...(defPatch.time !== undefined ? { time: defPatch.time } : {}),
+            ...(defPatch.durationMinutes !== undefined ? { durationMinutes: defPatch.durationMinutes } : {}),
+          },
+        };
+      });
+    }
+    await writeList(KEYS.events, rows);
+    if (anchor.seriesId && Object.keys(defPatch).length > 0) {
+      const j = defs.findIndex((d) => d.id === anchor.seriesId);
+      if (j !== -1) {
+        defs[j] = applyDefPatch(defs[j], defPatch);
+        await writeList(KEYS.series, defs);
+      }
+    }
+  });
+  for (const e of after) remind(e);
+  triggerGeofenceRefresh();
+  if (placeChanged.length > 0) void ensureEventCoords(placeChanged);
+  return { before, after };
+}
+
+/**
+ * A deletion of a repeating event's occurrences: only this one, this and the
+ * ones after, or all. Returns what went (and the series as it was) for undo.
+ */
+async function deleteEventScoped(
+  id: string,
+  scope: SeriesScope,
+): Promise<{ removed: Event[]; series: SeriesDef | null }> {
+  const removed: Event[] = [];
+  let series: SeriesDef | null = null;
+  await withEventLock(async () => {
+    const [rows, defs] = await Promise.all([readList<Event>(KEYS.events), readList<SeriesDef>(KEYS.series)]);
+    const anchor = rows.find((r) => r.id === id);
+    if (!anchor) return;
+    const plan = planSeriesDelete(rows, anchor, scope);
+    const gone = new Set(plan.ids);
+    for (const r of rows) if (gone.has(r.id)) removed.push(r);
+    await writeList(
+      KEYS.events,
+      rows.filter((r) => !gone.has(r.id)),
+    );
+    if (anchor.seriesId && plan.series !== 'keep') {
+      series = defs.find((d) => d.id === anchor.seriesId) ?? null;
+      await writeList(
+        KEYS.series,
+        plan.series === 'drop'
+          ? defs.filter((d) => d.id !== anchor.seriesId)
+          : defs.map((d) =>
+              d.id === anchor.seriesId
+                ? { ...d, recurrence: { ...d.recurrence, until: (plan.series as { until: string }).until } }
+                : d,
+            ),
+      );
+    }
+  });
+  for (const r of removed) {
+    void cancelReminder(r.id);
+    void cancelReminder(`leave-${r.id}`);
+  }
+  triggerGeofenceRefresh();
+  return { removed, series };
+}
+
+/** Removes a series and all its occurrences. */
+async function dropSeries(seriesId: string): Promise<void> {
+  const removed: Event[] = [];
+  await withEventLock(async () => {
+    const [rows, defs] = await Promise.all([readList<Event>(KEYS.events), readList<SeriesDef>(KEYS.series)]);
+    for (const r of rows) if (r.seriesId === seriesId) removed.push(r);
+    await writeList(
+      KEYS.events,
+      rows.filter((r) => r.seriesId !== seriesId),
+    );
+    await writeList(
+      KEYS.series,
+      defs.filter((d) => d.id !== seriesId),
+    );
+  });
+  for (const r of removed) {
+    void cancelReminder(r.id);
+    void cancelReminder(`leave-${r.id}`);
+  }
+  triggerGeofenceRefresh();
+}
+
+/** Puts rows back as they were (replacing any with the same id), and the series with them. */
+async function restoreEvents(rowsBack: Event[], series?: SeriesDef | null): Promise<void> {
+  await withEventLock(async () => {
+    const rows = await readList<Event>(KEYS.events);
+    const back = new Map(rowsBack.map((r) => [r.id, r]));
+    await writeList(KEYS.events, [
+      ...rowsBack.filter((r) => !rows.some((x) => x.id === r.id)),
+      ...rows.map((r) => back.get(r.id) ?? r),
+    ]);
+    if (series) {
+      const defs = await readList<SeriesDef>(KEYS.series);
+      await writeList(KEYS.series, [...defs.filter((d) => d.id !== series.id), series]);
+    }
+  });
+  for (const r of rowsBack) remind(r);
+  triggerGeofenceRefresh();
 }
 
 export const api = {
@@ -974,72 +1434,27 @@ export const api = {
   },
 
   // ── Events ──
-  listEvents: async () => ({
-    events: (await seedOnce(), await readList<Event>(KEYS.events)),
-    serverTime: nowIso(),
-  }),
-
-  createEvent: async (e: {
-    id: string;
-    title: string;
-    note?: string;
-    location?: string;
-    startsAt: string;
-    endsAt?: string;
-    reminderMinutesBefore?: number | null;
-    updatedAt: string;
-  }) => {
-    const rows = await readList<Event>(KEYS.events);
-    const existing = rows.find((r) => r.id === e.id);
-    if (existing) return existing;
-
-    const event: Event = {
-      id: e.id,
-      title: e.title,
-      note: e.note ?? null,
-      location: e.location ?? null,
-      startsAt: e.startsAt,
-      // Default duration matches what the old backend applied.
-      endsAt: e.endsAt ?? new Date(new Date(e.startsAt).getTime() + 60 * 60 * 1000).toISOString(),
-      endedAt: null,
-      reminderMinutesBefore: e.reminderMinutesBefore ?? null,
-      createdAt: nowIso(),
-      updatedAt: e.updatedAt,
-      deletedAt: null,
-    };
-    await writeList(KEYS.events, [event, ...rows]);
-    void scheduleEventReminder(event);
-    triggerGeofenceRefresh();
-    void ensureEventCoords(event.id);
-    return event;
+  listEvents: async () => {
+    await seedOnce();
+    await ensureSeriesFresh();
+    return { events: await readList<Event>(KEYS.events), serverTime: nowIso() };
   },
 
-  updateEvent: async (
-    id: string,
-    patch: Partial<
-      Pick<Event, 'title' | 'note' | 'location' | 'startsAt' | 'endsAt' | 'reminderMinutesBefore'>
-    > & { updatedAt?: string },
-  ) => {
-    const rows = await readList<Event>(KEYS.events);
-    const i = rows.findIndex((r) => r.id === id);
-    if (i === -1) throw new ApiError(404, 'NOT_FOUND', 'Event not found');
-    // A new place means the old coordinates describe somewhere else. Moving
-    // only the time keeps them, so a re-time never costs a lookup.
-    const placeChanged =
-      patch.location !== undefined &&
-      (patch.location ?? '').trim().toLowerCase() !== (rows[i].location ?? '').trim().toLowerCase();
-    rows[i] = {
-      ...rows[i],
-      ...patch,
-      ...(placeChanged ? { locationLat: null, locationLng: null, locationPlaceId: null } : {}),
-      updatedAt: patch.updatedAt ?? nowIso(),
-    };
-    await writeList(KEYS.events, rows);
-    void scheduleEventReminder(rows[i]);
-    triggerGeofenceRefresh();
-    if (placeChanged) void ensureEventCoords(id);
-    return rows[i];
-  },
+  createEvent: createEventRow,
+  updateEvent: updateEventRow,
+
+  /** Saves a repeating event's occurrences as one series. See `createEventSeries`. */
+  createEventSeries,
+  /** An edit of one occurrence, or of it and the ones after it, or of all of them. */
+  updateEventScoped,
+  /** A deletion of one occurrence, or of it and the ones after it, or of all of them. */
+  deleteEventScoped,
+  /** Takes a series away completely (undoing its creation). */
+  dropSeries,
+  /** Puts back what a scoped change took away or changed. */
+  restoreEvents,
+  /** The series a row belongs to, if the device still has its definition. */
+  getSeries: async (seriesId: string) => (await readList<SeriesDef>(KEYS.series)).find((d) => d.id === seriesId),
 
   endEvent: async (id: string) => {
     const rows = await readList<Event>(KEYS.events);
@@ -1049,7 +1464,14 @@ export const api = {
     const endedMs = Date.parse(now);
     const scheduledEndMs = Date.parse(rows[i].endsAt);
     rows[i] = { ...rows[i], endedAt: now, updatedAt: now };
-    await writeList(KEYS.events, rows);
+    await withEventLock(async () => {
+      // Re-read inside the lock: the row may have moved while this waited.
+      const fresh = await readList<Event>(KEYS.events);
+      const j = fresh.findIndex((r) => r.id === id);
+      if (j === -1) return;
+      fresh[j] = { ...fresh[j], endedAt: now, updatedAt: now };
+      await writeList(KEYS.events, fresh);
+    });
     void cancelReminder(id);
     // Also drop the travel-aware "time to leave" reminder, if one is queued.
     void cancelReminder(`leave-${id}`);
@@ -1084,15 +1506,7 @@ export const api = {
     return rows[i];
   },
 
-  deleteEvent: async (id: string) => {
-    const rows = await readList<Event>(KEYS.events);
-    await writeList(
-      KEYS.events,
-      rows.filter((r) => r.id !== id),
-    );
-    void cancelReminder(id);
-    void cancelReminder(`leave-${id}`);
-  },
+  deleteEvent: deleteEventRow,
 
   // ── Notes ──
   listNotes: async () => ({
@@ -1269,12 +1683,15 @@ export const api = {
     date: string;
     category?: IncomeCategory | ExpenseCategory | null;
     recurring?: boolean;
+    /** 'planned' = due on `date`, not paid. Left out, the entry is paid. */
+    status?: 'paid' | 'planned';
     updatedAt: string;
   }) => {
     const rows = await readList<MoneyEntry>(KEYS.money);
     const existing = rows.find((r) => r.id === e.id);
     if (existing) return existing;
 
+    const planned = e.status === 'planned';
     const entry: MoneyEntry = {
       id: e.id,
       kind: e.kind,
@@ -1283,8 +1700,11 @@ export const api = {
       // a negative expense would subtract twice on the summary.
       amount: Math.abs(e.amount),
       date: e.date,
+      // Only written when planned, so a paid entry is stored exactly as before.
+      ...(planned ? { status: 'planned' as const } : {}),
       category: e.category ?? null,
-      recurring: e.recurring ?? false,
+      // A payment that has not happened cannot already repeat itself.
+      recurring: planned ? false : (e.recurring ?? false),
       recurringFrom: null,
       createdAt: nowIso(),
       updatedAt: e.updatedAt,
@@ -1297,7 +1717,10 @@ export const api = {
   updateMoneyEntry: async (
     id: string,
     patch: Partial<
-      Pick<MoneyEntry, 'description' | 'amount' | 'date' | 'category' | 'kind' | 'recurring'>
+      Pick<
+        MoneyEntry,
+        'description' | 'amount' | 'date' | 'category' | 'kind' | 'recurring' | 'status'
+      >
     > & {
       updatedAt?: string;
     },
@@ -1307,6 +1730,9 @@ export const api = {
     if (i === -1) throw new ApiError(404, 'NOT_FOUND', 'Entry not found');
     const next = { ...rows[i], ...patch, updatedAt: patch.updatedAt ?? nowIso() };
     if (patch.amount !== undefined) next.amount = Math.abs(patch.amount);
+    // Paid is the absence of a status, so a paid entry reads as it always did.
+    if (patch.status === 'paid') delete next.status;
+    if (next.status === 'planned') next.recurring = false;
     rows[i] = next;
     await writeList(KEYS.money, rows);
     return rows[i];
@@ -1362,6 +1788,33 @@ export const api = {
     if (limit > 0) budgets[category] = limit;
     else delete budgets[category];
     await AsyncStorage.setItem(KEYS.budgets, JSON.stringify(budgets));
+    return budgets;
+  },
+
+  // ── The overall budget for a month: `{ 'YYYY-MM': amount }` ──
+  getMonthBudgets: async (): Promise<MonthBudgets> => {
+    try {
+      const raw = await AsyncStorage.getItem(KEYS.monthBudgets);
+      const parsed = raw ? JSON.parse(raw) : {};
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+      const out: MonthBudgets = {};
+      for (const [month, amount] of Object.entries(parsed)) {
+        if (/^\d{4}-\d{2}$/.test(month) && typeof amount === 'number' && amount > 0) {
+          out[month] = amount;
+        }
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  },
+
+  /** An amount of 0 or less clears that month's budget. */
+  setMonthBudget: async (month: string, amount: number) => {
+    const budgets = await api.getMonthBudgets();
+    if (amount > 0) budgets[month] = amount;
+    else delete budgets[month];
+    await AsyncStorage.setItem(KEYS.monthBudgets, JSON.stringify(budgets));
     return budgets;
   },
 
@@ -1426,6 +1879,7 @@ export const api = {
   // ── Agenda: events and tasks for a day or range, in local time ──
   agendaForDate: async (date: string) => {
     await seedOnce();
+    await ensureSeriesFresh();
     const [events, tasks] = await Promise.all([
       readList<Event>(KEYS.events),
       readList<Task>(KEYS.tasks),
@@ -1437,6 +1891,7 @@ export const api = {
   },
 
   agendaForRange: async (from: string, to: string) => {
+    await ensureSeriesFresh();
     const [events, tasks] = await Promise.all([
       readList<Event>(KEYS.events),
       readList<Task>(KEYS.tasks),
@@ -1468,6 +1923,7 @@ export const api = {
     await AsyncStorage.multiRemove([
       KEYS.tasks,
       KEYS.events,
+      KEYS.series,
       KEYS.notes,
       KEYS.shopping,
       KEYS.money,
@@ -1475,6 +1931,7 @@ export const api = {
       KEYS.shopHistory,
       KEYS.priceFactor,
       KEYS.budgets,
+      KEYS.monthBudgets,
       KEYS.chat,
     ]);
     // Rows are gone, so their alarms must go with them.

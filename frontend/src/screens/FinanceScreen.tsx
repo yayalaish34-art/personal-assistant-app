@@ -33,6 +33,8 @@ import {
   Download,
   ChartPie,
   TriangleAlert,
+  Wallet,
+  Clock,
 } from 'lucide-react-native';
 
 import { Screen, LitDisc } from '../components/ui';
@@ -63,15 +65,21 @@ import { formatMoney } from '../lib/currency';
 import {
   debtTotals,
   insightsFor,
+  isPlanned,
   isValidDay,
+  monthBudgetStatus,
   monthCsv,
   monthKey,
   monthLabel,
+  plannedPayments,
   shiftDay,
   shiftMonth,
   totalsFor,
   type Budgets,
   type Insight,
+  type MonthBudgets,
+  type MonthBudgetStatus,
+  type PlannedPayment,
 } from '../lib/finance';
 import type { RootStackParamList } from '../navigation';
 import {
@@ -101,7 +109,9 @@ type Nav = NativeStackNavigationProp<RootStackParamList>;
 type Editor =
   | { kind: 'income' | 'expense'; entry: MoneyEntry | null }
   | { kind: 'debt'; entry: Debt | null }
-  | { kind: 'budget' };
+  | { kind: 'budget' }
+  /** The overall budget for the month on screen. */
+  | { kind: 'monthBudget' };
 
 /**
  * The lit disc beside each list's heading, in that list's hue — the same discs
@@ -119,6 +129,9 @@ const DISC = {
   },
   get debts() {
     return NIGHT.discs.tasks;
+  },
+  get planned() {
+    return NIGHT.discs.meetings;
   },
 };
 
@@ -219,6 +232,9 @@ const widthOf = (v: Animated.Value) =>
  */
 function MonthSwitcher({ month, onChange }: { month: string; onChange: (m: string) => void }) {
   const current = monthKey();
+  // One month ahead is allowed: that is where next month's budget is set and
+  // where its planned payments are counted, before the month has begun.
+  const latest = shiftMonth(current, 1);
   const Back = isRTL() ? ChevronRight : ChevronLeft;
   const Forward = isRTL() ? ChevronLeft : ChevronRight;
   const go = (delta: number) => {
@@ -248,9 +264,9 @@ function MonthSwitcher({ month, onChange }: { month: string; onChange: (m: strin
       </View>
       <Pressable
         onPress={() => go(1)}
-        disabled={month >= current}
+        disabled={month >= latest}
         hitSlop={6}
-        style={[styles.monthArrow, month >= current && styles.monthArrowOff]}
+        style={[styles.monthArrow, month >= latest && styles.monthArrowOff]}
         accessibilityRole="button"
         accessibilityLabel={t('fin.nextMonth')}
       >
@@ -483,6 +499,96 @@ function CategoryBreakdown({
   );
 }
 
+/**
+ * The month's overall budget: what is left once what was paid and what is
+ * still planned are both taken out. The bar fills with the paid part in
+ * solid colour and the planned part, lighter, after it — so money promised to
+ * someone reads as spoken for without being counted as spent.
+ */
+function MonthBudgetCard({
+  status,
+  money,
+  onEdit,
+}: {
+  status: MonthBudgetStatus;
+  money: (n: number) => string;
+  onEdit: () => void;
+}) {
+  const start = { textAlign: alignStart() } as const;
+  const { budget, spent, planned, remaining } = status;
+  const over = remaining !== null && remaining < 0;
+  const paidShare = budget ? Math.min(1, spent / budget) : 0;
+  const usedShare = budget ? Math.min(1, (spent + planned) / budget) : 0;
+  const ink = over ? colors.danger : usedShare > 0.8 ? AURA.yellow.ink : AURA.green.ink;
+  const plannedInk = AURA.blue.ink;
+
+  return (
+    <View style={styles.card}>
+      <View style={styles.cardHead}>
+        <Wallet color={AURA.blue.ink} size={16} strokeWidth={2.2} />
+        <Text style={[styles.cardTitle, start]} numberOfLines={1}>
+          {t('fin.mb.title', { month: monthLabel(status.month, locale()) })}
+        </Text>
+        <Pressable onPress={onEdit} hitSlop={8} accessibilityRole="button">
+          <Text style={styles.cardAction}>{t(budget !== null ? 'fin.mb.edit' : 'fin.mb.set')}</Text>
+        </Pressable>
+      </View>
+
+      {budget !== null ? (
+        <>
+          <View style={styles.catLine}>
+            <Text style={[styles.catName, start]} numberOfLines={1}>
+              {t(over ? 'fin.mb.over' : 'fin.mb.remaining')}
+            </Text>
+            <Text style={[styles.mbRemaining, over && { color: colors.danger }]} numberOfLines={1}>
+              {money(Math.abs(remaining ?? 0))}
+            </Text>
+          </View>
+          <View style={styles.catTrack}>
+            {/* Planned, behind; paid, in front — both grow from the start edge. */}
+            <View
+              style={[
+                styles.catFill,
+                startAt(0),
+                { width: `${usedShare > 0 ? Math.max(2, usedShare * 100) : 0}%`, backgroundColor: plannedInk, opacity: 0.45 },
+              ]}
+            />
+            <View
+              style={[
+                styles.catFill,
+                startAt(0),
+                { width: `${paidShare > 0 ? Math.max(2, paidShare * 100) : 0}%`, backgroundColor: ink },
+              ]}
+            />
+          </View>
+        </>
+      ) : (
+        <Text style={[styles.hintLine, start]}>{t('fin.mb.empty')}</Text>
+      )}
+
+      <View style={styles.mbLegend}>
+        <View style={styles.mbLegendItem}>
+          <View style={[styles.legendDot, { backgroundColor: ink }]} />
+          <Text style={styles.mbLegendText} numberOfLines={1}>
+            {t('fin.mb.paid')} · {money(spent)}
+          </Text>
+        </View>
+        <View style={styles.mbLegendItem}>
+          <View style={[styles.legendDot, { backgroundColor: plannedInk }]} />
+          <Text style={styles.mbLegendText} numberOfLines={1}>
+            {t('fin.mb.planned')} · {money(planned)}
+          </Text>
+        </View>
+        {budget !== null ? (
+          <Text style={styles.mbLegendText} numberOfLines={1}>
+            {t('fin.mb.of', { budget: money(budget) })}
+          </Text>
+        ) : null}
+      </View>
+    </View>
+  );
+}
+
 /** The sheet's date: a step either way, today and yesterday, or typed. */
 function DateField({ value, onChange }: { value: string; onChange: (v: string) => void }) {
   const start = { textAlign: alignStart() } as const;
@@ -547,6 +653,8 @@ export default function FinanceScreen() {
   const [entries, setEntries] = useState<MoneyEntry[]>([]);
   const [debts, setDebts] = useState<Debt[]>([]);
   const [budgets, setBudgets] = useState<Budgets>({});
+  /** The overall budget per month, `{ 'YYYY-MM': amount }`. */
+  const [monthBudgets, setMonthBudgets] = useState<MonthBudgets>({});
   const [editor, setEditor] = useState<Editor | null>(null);
   /** The sheet sits above the keys while they're up, rather than under them. */
   const keyboardLift = useKeyboardLift(undefined, editor !== null);
@@ -562,6 +670,9 @@ export default function FinanceScreen() {
   const [fPerson, setFPerson] = useState('');
   const [fDirection, setFDirection] = useState<'owe' | 'owed'>('owe');
   const [fRecurring, setFRecurring] = useState(false);
+  /** Due on the date, not paid yet. */
+  const [fPlanned, setFPlanned] = useState(false);
+  const [fMonthBudget, setFMonthBudget] = useState('');
   const [fBudgets, setFBudgets] = useState<Partial<Record<ExpenseCategory, string>>>({});
   // Counts the sheet's openings, to key its spring on (see the sheet).
   const [sheetOpens, setSheetOpens] = useState(0);
@@ -576,11 +687,12 @@ export default function FinanceScreen() {
     let active = true;
     (async () => {
       try {
-        const [{ entries: e }, { debts: d }, prof, b] = await Promise.all([
+        const [{ entries: e }, { debts: d }, prof, b, mb] = await Promise.all([
           api.listMoney(),
           api.listDebts(),
           storage.getProfile(),
           api.getBudgets(),
+          api.getMonthBudgets(),
         ]);
         if (!active) return;
         if (animate) animateLayout();
@@ -588,6 +700,7 @@ export default function FinanceScreen() {
         setDebts(d);
         setCurrency(prof.currency);
         setBudgets(b);
+        setMonthBudgets(mb);
       } catch {
         /* local storage; nothing to retry against */
       }
@@ -603,6 +716,13 @@ export default function FinanceScreen() {
 
   const totals = useMemo(() => totalsFor(entries, month), [entries, month]);
   const owing = useMemo(() => debtTotals(debts), [debts]);
+  // The month's overall budget against paid and planned, and every unpaid
+  // payment soonest first (whichever month it falls in).
+  const budgetStatus = useMemo(
+    () => monthBudgetStatus(entries, monthBudgets[month], month),
+    [entries, monthBudgets, month],
+  );
+  const planned = useMemo(() => plannedPayments(entries), [entries]);
   const insights = useMemo(
     () => insightsFor(entries, month, budgets, moneyIn(currency)),
     [entries, month, budgets, currency],
@@ -616,6 +736,8 @@ export default function FinanceScreen() {
     const q = query.trim().toLocaleLowerCase();
     return entries.filter((e) => {
       if (!e.date.startsWith(month)) return false;
+      // Planned payments have their own section: they are not paid yet.
+      if (isPlanned(e)) return false;
       if (!q) return true;
       const cat = e.category
         ? t(`${e.kind === 'income' ? 'fin.inc' : 'fin.exp'}.${e.category}`)
@@ -677,13 +799,15 @@ export default function FinanceScreen() {
   const defaultDate = () =>
     month === monthKey() ? toDateStr(new Date()) : `${month}-01`;
 
-  const openMoney = (kind: 'income' | 'expense', entry: MoneyEntry | null) => {
+  const openMoney = (kind: 'income' | 'expense', entry: MoneyEntry | null, asPlanned = false) => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     setFDesc(entry?.description ?? '');
     setFAmount(entry ? String(entry.amount) : '');
-    setFDate(entry?.date ?? defaultDate());
+    // A planned payment is for later: it starts dated tomorrow, not today.
+    setFDate(entry?.date ?? (asPlanned ? shiftDay(toDateStr(new Date()), 1) : defaultDate()));
     setFCat(entry?.category ?? null);
     setFRecurring(!!entry?.recurring);
+    setFPlanned(entry ? isPlanned(entry) : asPlanned);
     setSheetOpens((n) => n + 1);
     setEditor({ kind, entry });
   };
@@ -697,6 +821,45 @@ export default function FinanceScreen() {
     setFDirection(debt?.direction ?? 'owe');
     setSheetOpens((n) => n + 1);
     setEditor({ kind: 'debt', entry: debt });
+  };
+
+  const openMonthBudget = () => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    setFMonthBudget(monthBudgets[month] ? String(monthBudgets[month]) : '');
+    setSheetOpens((n) => n + 1);
+    setEditor({ kind: 'monthBudget' });
+  };
+
+  const saveMonthBudget = async () => {
+    const raw = fMonthBudget.trim();
+    const n = raw ? parseAmount(raw) : 0;
+    if (!Number.isFinite(n) || n < 0) {
+      Alert.alert(t('fin.missingAmount'), t('fin.missingAmountBody'));
+      return;
+    }
+    try {
+      const next = await api.setMonthBudget(month, n);
+      animateLayout();
+      setMonthBudgets(next);
+      setEditor(null);
+    } catch (e) {
+      Alert.alert(t('common.error'), (e as Error).message);
+    }
+  };
+
+  /** A planned payment has now been paid: it becomes spending, dated today. */
+  const markPaid = async (p: PlannedPayment) => {
+    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    try {
+      await api.updateMoneyEntry(p.id, {
+        status: 'paid',
+        date: toDateStr(new Date()),
+        updatedAt: new Date().toISOString(),
+      });
+      load(true);
+    } catch (e) {
+      Alert.alert(t('common.error'), (e as Error).message);
+    }
   };
 
   const openBudgets = () => {
@@ -717,7 +880,7 @@ export default function FinanceScreen() {
     if (!cat || !budgets[cat]) return;
     const m = date.slice(0, 7);
     const spent = list
-      .filter((e) => e.kind === 'expense' && e.category === cat && e.date.startsWith(m))
+      .filter((e) => e.kind === 'expense' && !isPlanned(e) && e.category === cat && e.date.startsWith(m))
       .reduce((s, e) => s + e.amount, 0);
     const limit = budgets[cat]!;
     if (spent <= limit) return;
@@ -751,6 +914,7 @@ export default function FinanceScreen() {
   const save = async () => {
     if (!editor) return;
     if (editor.kind === 'budget') return saveBudgets();
+    if (editor.kind === 'monthBudget') return saveMonthBudget();
 
     const amount = parseAmount(fAmount);
     if (!Number.isFinite(amount) || amount <= 0) {
@@ -815,7 +979,8 @@ export default function FinanceScreen() {
           date: fDate,
           category: fCat,
           // A copy is not a source; only an original carries the repeat.
-          ...(editor.entry.recurringFrom ? {} : { recurring: fRecurring }),
+          ...(editor.entry.recurringFrom ? {} : { recurring: fPlanned ? false : fRecurring }),
+          status: fPlanned ? 'planned' : 'paid',
           updatedAt: stamp,
         });
       } else {
@@ -827,14 +992,18 @@ export default function FinanceScreen() {
           date: fDate,
           category: fCat,
           recurring: fRecurring,
+          ...(fPlanned ? { status: 'planned' as const } : {}),
           updatedAt: stamp,
         });
       }
       setEditor(null);
-      // Following the row: saved into another month, the page goes there.
-      if (fDate.slice(0, 7) !== month) setMonth(fDate.slice(0, 7));
+      // Following the row: saved into another month, the page goes there —
+      // as far ahead as next month, which is as far as the page goes.
+      if (fDate.slice(0, 7) !== month && fDate.slice(0, 7) <= shiftMonth(monthKey(), 1)) {
+        setMonth(fDate.slice(0, 7));
+      }
       load(true);
-      if (saved.kind === 'expense') {
+      if (saved.kind === 'expense' && !isPlanned(saved)) {
         const list = [saved, ...entries.filter((e) => e.id !== saved.id)];
         warnIfOverBudget(saved.category as ExpenseCategory | null, saved.date, list);
       }
@@ -965,7 +1134,9 @@ export default function FinanceScreen() {
 
   const sheetTitle = !editor
     ? ''
-    : editor.kind === 'budget'
+    : editor.kind === 'monthBudget'
+      ? t('fin.mb.sheet', { month: monthLabel(month, locale()) })
+      : editor.kind === 'budget'
       ? t('fin.setBudget')
       : editor.kind === 'debt'
         ? t(editor.entry ? 'fin.editDebt' : 'fin.addDebt')
@@ -1122,6 +1293,52 @@ export default function FinanceScreen() {
     );
   };
 
+  /**
+   * One payment that is due and not paid. Its due date reads where a paid
+   * row's date would, and "Mark paid" turns it into spending dated today.
+   */
+  const plannedRow = (p: PlannedPayment, i: number) => {
+    const isIncome = p.kind === 'income';
+    const ink = p.overdue ? colors.danger : AURA.blue.ink;
+    const entry = entries.find((e) => e.id === p.id);
+    return (
+      <Entrance key={p.id} delay={beat(5 + i)} from={16}>
+        <Pressable
+          onPress={() => entry && openMoney(entry.kind, entry)}
+          style={({ pressed }) => [styles.row, pressed && styles.pressedDim]}
+          accessibilityRole="button"
+        >
+          <View style={[styles.rowEdge, startAt(0), { backgroundColor: ink }]} />
+          <View style={styles.rowBody}>
+            <Text style={[styles.rowTitle, start]} numberOfLines={1}>
+              {p.description}
+            </Text>
+            <Text
+              style={[styles.rowMeta, start, p.overdue && { color: colors.danger }]}
+              numberOfLines={1}
+            >
+              {t(p.overdue ? 'fin.planned.overdue' : 'fin.planned.due', { date: longDate(p.date) })}
+            </Text>
+          </View>
+          <Text style={[styles.amount, { color: ink }]}>
+            {isIncome ? '+' : '−'}
+            {money(p.amount)}
+          </Text>
+          <Pressable
+            onPress={() => markPaid(p)}
+            hitSlop={6}
+            style={({ pressed }) => [styles.payBtn, pressed && styles.pressedDim]}
+            accessibilityRole="button"
+            accessibilityLabel={`${t('fin.planned.markPaid')}: ${p.description}`}
+          >
+            <Check color={NIGHT.blue[0]} size={13} strokeWidth={3} />
+            <Text style={styles.payBtnText}>{t('fin.planned.markPaid')}</Text>
+          </Pressable>
+        </Pressable>
+      </Entrance>
+    );
+  };
+
   const emptyRow = (at: number, key: string) => (
     <Entrance delay={beat(at + 1)} from={16}>
       <View style={styles.empty}>
@@ -1204,6 +1421,11 @@ export default function FinanceScreen() {
           />
         </Entrance>
 
+        {/* ── The month's overall budget: paid, planned, what is left ── */}
+        <Entrance delay={beat(3)} from={16}>
+          <MonthBudgetCard status={budgetStatus} money={money} onEdit={openMonthBudget} />
+        </Entrance>
+
         {/* ── What the month is saying ── */}
         {hasMonth && insights.length > 0 ? (
           <Entrance delay={beat(3)} from={16}>
@@ -1250,6 +1472,31 @@ export default function FinanceScreen() {
             entrance, so a list builds down the page rather than arriving as a
             block. Rows are keyed by id: one saved from the sheet mounts, and
             mounting is what brings it in. */}
+
+        {/* ── Planned payments: due, not paid — whichever month they fall in ── */}
+        {planned.length > 0 || !nothingYet ? (
+          <>
+            <Entrance delay={beat(4)} from={16}>
+              <View style={styles.sectionHead}>
+                <LitDisc colors={DISC.planned} size={32}>
+                  <Clock color={NIGHT.glyph} size={16} strokeWidth={2.4} />
+                </LitDisc>
+                <Text style={[styles.sectionTitle, start]}>{t('fin.planned.title')}</Text>
+                <Pressable
+                  onPress={() => openMoney('expense', null, true)}
+                  style={({ pressed }) => [styles.roundBtn, pressed && styles.pressedDim]}
+                  accessibilityRole="button"
+                  accessibilityLabel={t('fin.planned.title')}
+                >
+                  <Plus color={colors.text} size={19} strokeWidth={2.2} />
+                </Pressable>
+              </View>
+            </Entrance>
+            {planned.length === 0
+              ? emptyRow(4, 'fin.planned.empty')
+              : planned.map((p, i) => plannedRow(p, i))}
+          </>
+        ) : null}
 
         {/* ── Income ── */}
         <Entrance delay={beat(incomeAt)} from={16}>
@@ -1380,7 +1627,31 @@ export default function FinanceScreen() {
                 style={styles.sheetBody}
                 keyboardShouldPersistTaps="handled"
               >
-                {editor?.kind === 'budget' ? (
+                {editor?.kind === 'monthBudget' ? (
+                  <>
+                    <Text style={[styles.hintLine, start]}>{t('fin.mb.hint')}</Text>
+                    <TextInput
+                      value={fMonthBudget}
+                      onChangeText={setFMonthBudget}
+                      keyboardType="decimal-pad"
+                      placeholder="0"
+                      placeholderTextColor={colors.textMuted}
+                      selectionColor={NIGHT.blue[0]}
+                      style={[styles.input, start]}
+                      autoFocus
+                    />
+                    {(() => {
+                      // What is already spoken for, so the number typed has
+                      // something to be set against.
+                      const s = budgetStatus;
+                      return s.spent > 0 || s.planned > 0 ? (
+                        <Text style={[styles.hintLine, start, { marginTop: 8 }]}>
+                          {t('fin.mb.paid')} · {money(s.spent)}   {t('fin.mb.planned')} · {money(s.planned)}
+                        </Text>
+                      ) : null;
+                    })()}
+                  </>
+                ) : editor?.kind === 'budget' ? (
                   <>
                     <Text style={[styles.hintLine, start]}>{t('fin.setBudgetHint')}</Text>
                     {EXPENSE_CATEGORIES.map((cat) => {
@@ -1529,8 +1800,32 @@ export default function FinanceScreen() {
 
                         {/* A copy made from a repeating entry is not itself a
                             source, so it has nothing to switch. */}
+                        {/* Due on the date above and not paid yet: counted against
+                            the month's budget, never as spent. */}
                         {editor?.kind === 'income' || editor?.kind === 'expense' ? (
-                          editor.entry?.recurringFrom ? null : (
+                          <View style={styles.switchRow}>
+                            <Clock color={colors.textMuted} size={17} strokeWidth={2} />
+                            <View style={{ flex: 1 }}>
+                              <Text style={[styles.switchTitle, start]}>{t('fin.planned.switch')}</Text>
+                              <Text style={[styles.switchHint, start]}>
+                                {t('fin.planned.switchHint')}
+                              </Text>
+                            </View>
+                            <Switch
+                              value={fPlanned}
+                              onValueChange={(v) => {
+                                Haptics.selectionAsync();
+                                setFPlanned(v);
+                              }}
+                              trackColor={{ true: NIGHT.blue[1], false: NIGHT.cardAlt }}
+                              ios_backgroundColor={NIGHT.cardAlt}
+                              thumbColor={colors.primaryText}
+                            />
+                          </View>
+                        ) : null}
+
+                        {editor?.kind === 'income' || editor?.kind === 'expense' ? (
+                          editor.entry?.recurringFrom || fPlanned ? null : (
                             <View style={styles.switchRow}>
                               <Repeat color={colors.textMuted} size={17} strokeWidth={2} />
                               <View style={{ flex: 1 }}>
@@ -1748,6 +2043,23 @@ const styles = themed(() =>
       overflow: 'hidden',
     },
     catFill: { position: 'absolute', top: 0, bottom: 0, borderRadius: 3 },
+    // ── The month's overall budget ──
+    mbRemaining: { fontSize: 22, ...font(700), color: colors.text, letterSpacing: -0.4 },
+    mbLegend: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', columnGap: 14, rowGap: 4 },
+    mbLegendItem: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+    mbLegendText: { fontSize: 12, ...font(600), color: colors.textMuted },
+    payBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 5,
+      paddingHorizontal: 11,
+      paddingVertical: 7,
+      borderRadius: 50,
+      backgroundColor: NIGHT.cardAlt,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: NIGHT.line,
+    },
+    payBtnText: { fontSize: 12, ...font(700), color: NIGHT.blue[0] },
 
     // ── Search ──
     searchRow: {

@@ -3,6 +3,8 @@ import { AppState } from 'react-native';
 import * as Haptics from 'expo-haptics';
 
 import { api, uuid } from './api';
+import { formatMoney } from './currency';
+import { storage } from './storage';
 import { isClearNo, isClearYes } from './deleteGuard';
 import { LiveSession } from './geminiLive';
 import { t, locale, getVoiceLanguage } from './i18n';
@@ -10,7 +12,7 @@ import { requestLocationPermission, startLocationTracking, stopLocationTracking 
 import { isLikelyNoise } from './noiseFilter';
 import { requestMicrophone } from './permissions';
 import { linesFromSaved, linesToSave } from './savedLines';
-import { describeChange, heldResult, WRITE_TOOLS, type KnownEntry, type PendingItem } from './pendingChanges';
+import { actionsOf, describeChanges, heldResult, WRITE_TOOLS, type KnownEntry, type PendingItem } from './pendingChanges';
 import {
   agentAgenda,
   applyActions,
@@ -1078,9 +1080,24 @@ export function useVoiceSession(options: {
         /* the names alone, then */
       }
     }
-    const items = writes
-      .map((a) => describeChange(a, uuid(), t, tag, known))
-      .filter((i): i is PendingItem => i !== null);
+    // Money rows say their amount in the user's own currency, and a payment
+    // being marked paid shows how much it is.
+    let money: ((n: number) => string) | undefined;
+    if (writes.some((w) => ['mark_paid', 'set_monthly_budget', 'add_money_entry'].includes(w.tool))) {
+      try {
+        const markingPaid = writes.some((w) => w.tool === 'mark_paid');
+        const [prof, { entries }] = await Promise.all([
+          storage.getProfile(),
+          markingPaid ? api.listMoney() : Promise.resolve({ entries: [] }),
+        ]);
+        money = (n) => formatMoney(n, prof.currency, tag);
+        for (const e of entries) known[e.id] = { title: e.description, amount: e.amount };
+      } catch {
+        /* plain figures, then */
+      }
+    }
+    // A series of events is one row, however many occurrences it has.
+    const items = describeChanges(writes, uuid, t, tag, known, money);
     if (items.length === 0) return;
     const turn = breakdownRef.current.turn;
     const open = approvalRef.current;
@@ -1119,7 +1136,7 @@ export function useVoiceSession(options: {
       if (approvalRef.current?.lineId === lineId) approvalRef.current = null;
       if (chosen.length > 0) {
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-        const applied = await applyActions(chosen.map((i) => i.action));
+        const applied = await applyActions(actionsOf(chosen));
         if (!doneRef.current) tally(applied);
         onChangedRef.current?.();
         refreshAgenda();

@@ -87,6 +87,8 @@ export type AgendaItem = {
   /** Tasks carry explicit completion; events derive it from the clock. */
   isDone?: boolean;
   endsAt?: string;
+  /** Tasks only: local HH:MM it is due, which `time` is not when it has a start. */
+  dueTime?: string;
   /** Events only: how far ahead it rings, or null for no reminder. */
   reminderMinutesBefore?: number | null;
   /** Events only: where, as typed, and where it resolved to — for "Navigate". */
@@ -118,12 +120,21 @@ export function eventToItem(e: Event): AgendaItem {
 /** Wire task → local-time agenda item. Undated tasks get an empty time. */
 export function taskToItem(t: Task): AgendaItem {
   const due = t.dueAt ? new Date(t.dueAt) : null;
+  const start = t.startAt ? new Date(t.startAt) : null;
+  // A task with a start and a due on the same day is a block of time: it sits
+  // in the calendar from its start and runs to its due. Placed by the due
+  // alone, a workout set to 06:00–07:30 showed at 07:30, and moving its start
+  // changed nothing on screen. A start on another day keeps the due as before.
+  const block =
+    due && start && toDateStr(start) === toDateStr(due) && start.getTime() < due.getTime();
   return {
     id: t.id,
     kind: 'task',
     title: t.title,
     date: due ? toDateStr(due) : '',
-    time: due ? toTimeStr(due) : '',
+    time: block ? toTimeStr(start!) : due ? toTimeStr(due) : '',
+    ...(block ? { endsAt: t.dueAt! } : {}),
+    dueTime: due ? toTimeStr(due) : '',
     notes: t.notes ?? '',
     isDone: t.isDone,
   };

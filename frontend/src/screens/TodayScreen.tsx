@@ -897,13 +897,18 @@ export default function TodayScreen() {
    * is never late during its own day.
    */
   const suggested = useMemo(() => {
-    const isLate = (i: AgendaItem) =>
-      i.kind === 'task' &&
-      !i.isDone &&
-      Boolean(i.time) &&
-      i.time !== '00:00' &&
-      i.time !== '23:59' &&
-      i.time < nowTime;
+    // Late is past its due, not past its start: a task may be under way.
+    const isLate = (i: AgendaItem) => {
+      const due = i.dueTime ?? i.time;
+      return (
+        i.kind === 'task' &&
+        !i.isDone &&
+        Boolean(due) &&
+        due !== '00:00' &&
+        due !== '23:59' &&
+        due < nowTime
+      );
+    };
     const byTime = (a: AgendaItem, b: AgendaItem) =>
       (a.time || '99:99').localeCompare(b.time || '99:99');
     const open = items.filter((i) => statusOf(i, now) !== 'done');

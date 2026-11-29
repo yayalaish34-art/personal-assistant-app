@@ -980,4 +980,10 @@ export const he: Dict = {
   'project.waitsFor': 'אחרי: {{names}}',
   'project.formProject': 'פרויקט: {{name}}',
   'project.formWaits': 'ממתינה ל: {{names}}',
+
+  // בלוקים של עבודה: זמן שהוקצה למשימה גדולה, שורה אחת בכרטיס האישור
+  'workblocks.verb': 'בלוקים לעבודה',
+  'workblocks.count': '{{count}} בלוקים',
+  'workblocks.hours': '{{count}} ש׳',
+  'workblocks.min': '{{count}} דק׳',
 };

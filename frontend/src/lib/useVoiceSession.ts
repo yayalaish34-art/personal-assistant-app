@@ -14,6 +14,16 @@ import { requestMicrophone } from './permissions';
 import { linesFromSaved, linesToSave } from './savedLines';
 import { actionsOf, describeChanges, heldResult, WRITE_TOOLS, type KnownEntry, type PendingItem } from './pendingChanges';
 import {
+  callsForTurn,
+  callTitle,
+  emptyLedger,
+  lastUserText,
+  recordCall,
+  resultOk,
+  userTurnCount,
+  type Ledger,
+} from './requestLedger';
+import {
   agentAgenda,
   applyActions,
   generateImage,
@@ -35,8 +45,10 @@ import {
   clearConversation,
   loadConversation,
   loadLines,
+  logChanges,
   saveConversation,
   saveLines,
+  settleChanges,
   VoiceUnavailableError,
   type AppliedChange,
   type BreakdownItem,
@@ -254,6 +266,11 @@ export function useVoiceSession(options: {
   const [runId, setRunId] = useState(0);
 
   const historyRef = useRef<TurnMessage[]>([]);
+  /**
+   * The tools she has called during the user's current request — what the
+   * server checks her list of parts against when she calls request_checklist.
+   */
+  const ledgerRef = useRef<Ledger>(emptyLedger());
   /** The tap handlers need the current lines, not a render's. */
   const linesRef = useRef<Line[]>([]);
   linesRef.current = lines;
@@ -546,7 +563,22 @@ export function useVoiceSession(options: {
       // Her answer to the approval card, from a spoken yes or no. The session
       // has already checked the yes was the user's own words.
       if (name === 'confirm_changes') return confirmByVoiceRef.current(args.approve === true);
-      const { result, actions } = await runAgentTool(name, args, userNameRef.current);
+      // What the user said and what she has done about it so far. The server
+      // cannot hear the live audio, so a long request's length and the "from
+      // the list" in "take X off the list" reach it this way. The tools run
+      // so far go only with request_checklist, which compares them with her
+      // own list of the request's parts.
+      const turn = userTurnCount(historyRef.current);
+      const request = lastUserText(historyRef.current);
+      const { result, actions } = await runAgentTool(name, args, userNameRef.current, {
+        request,
+        ...(name === 'request_checklist' ? { calls: callsForTurn(ledgerRef.current, turn) } : {}),
+      });
+      ledgerRef.current = recordCall(ledgerRef.current, turn, {
+        name,
+        ...(callTitle(args) ? { title: callTitle(args) } : {}),
+        ok: resultOk(result),
+      });
       if (doneRef.current) return result;
       // Cards and lookups show at once; anything that would change the
       // user's data waits on the approval card instead of being written.
@@ -1107,6 +1139,9 @@ export function useVoiceSession(options: {
     // A series of events is one row, however many occurrences it has.
     const items = describeChanges(writes, uuid, t, tag, known, money);
     if (items.length === 0) return;
+    // On the record as "waiting", so "was it saved?" has a true answer while
+    // the card is still open.
+    void logChanges(items, 'waiting');
     const turn = breakdownRef.current.turn;
     const open = approvalRef.current;
     const openLine = open ? linesRef.current.find((l) => l.id === open.lineId) : undefined;
@@ -1142,6 +1177,9 @@ export function useVoiceSession(options: {
       const skipped = approval.items.filter((i) => !approval.selected.includes(i.key));
       setApproval(lineId, (a) => ({ ...a, status: chosen.length > 0 ? 'approved' : 'cancelled' }));
       if (approvalRef.current?.lineId === lineId) approvalRef.current = null;
+      // The record: ticked rows are saved, unticked rows are not.
+      if (chosen.length > 0) void settleChanges(chosen.map((i) => i.key), 'approved');
+      if (skipped.length > 0) void settleChanges(skipped.map((i) => i.key), 'cancelled');
       if (chosen.length > 0) {
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         const applied = await applyActions(actionsOf(chosen));
@@ -1162,6 +1200,7 @@ export function useVoiceSession(options: {
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
       setApproval(lineId, (a) => ({ ...a, status: 'cancelled' }));
       if (approvalRef.current?.lineId === lineId) approvalRef.current = null;
+      void settleChanges(line.approval.items.map((i) => i.key), 'cancelled');
       return true;
     },
     [setApproval],
@@ -1395,6 +1434,7 @@ export function useVoiceSession(options: {
 
   const startOver = useCallback(() => {
     historyRef.current = [];
+    ledgerRef.current = emptyLedger();
     liveLinesRef.current = new Map();
     breakdownRef.current = { turn: '', lineId: null, items: [] };
     setLines([]);

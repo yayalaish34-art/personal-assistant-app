@@ -18,6 +18,18 @@ import { sameItem } from './shopping';
 import { readRecurrence, wholeSeriesScope } from './series';
 import { extraRemindersFrom, readExtraReminders } from './prep';
 import { taskPriority } from './projects';
+import {
+  addEntries,
+  dropWaiting,
+  entriesFromItems,
+  readLog,
+  settleEntries,
+  type ChangeLogEntry,
+  type ChangeOutcome,
+  type LoggableItem,
+} from './changeLog';
+import type { LedgerCall } from './requestLedger';
+import { eventForGroceries } from './eventLink';
 
 // The meeting-prep card is parsed in prep.ts (no native imports, so it can be
 // tested); it lives here as far as the rest of the voice code is concerned.
@@ -617,6 +629,62 @@ export async function clearConversation(): Promise<void> {
   }
 }
 
+// ── What became of her changes ──────────────────────────────────────────────
+//
+// The approval cards live on this phone, so this is the one place that can say
+// whether a change she prepared was approved, cancelled or is still waiting.
+// The last 20 are kept (see changeLog.ts) and ride along in every snapshot, for
+// her `whats_done` tool. Reads and writes go through one queue so two card rows
+// settling at once cannot overwrite each other.
+
+const CHANGE_LOG_KEY = '@pa/changeLog';
+let changeLogCache: ChangeLogEntry[] | null = null;
+let changeLogQueue: Promise<unknown> = Promise.resolve();
+
+async function readChangeLog(): Promise<ChangeLogEntry[]> {
+  if (changeLogCache) return changeLogCache;
+  try {
+    const raw = await AsyncStorage.getItem(CHANGE_LOG_KEY);
+    // A row still "waiting" from before a restart can never be approved now.
+    changeLogCache = dropWaiting(readLog(raw ? JSON.parse(raw) : []));
+  } catch {
+    changeLogCache = [];
+  }
+  return changeLogCache;
+}
+
+/** Applies `change` to the log, in order with every other change to it. */
+function updateChangeLog(change: (log: ChangeLogEntry[]) => ChangeLogEntry[]): Promise<void> {
+  const next = changeLogQueue.then(async () => {
+    const updated = change(await readChangeLog());
+    changeLogCache = updated;
+    try {
+      await AsyncStorage.setItem(CHANGE_LOG_KEY, JSON.stringify(updated));
+    } catch {
+      /* the in-memory copy still answers this session */
+    }
+  });
+  changeLogQueue = next.catch(() => undefined);
+  return next.catch(() => undefined);
+}
+
+export async function loadChangeLog(): Promise<ChangeLogEntry[]> {
+  await changeLogQueue;
+  return readChangeLog();
+}
+
+/** Rows of an approval card, recorded as they are prepared or settled. */
+export function logChanges(items: LoggableItem[], outcome: ChangeOutcome): Promise<void> {
+  const at = new Date().toISOString();
+  return updateChangeLog((log) => addEntries(log, entriesFromItems(items, outcome, at)));
+}
+
+/** Rows that were waiting have now been approved or cancelled. */
+export function settleChanges(keys: string[], outcome: 'approved' | 'cancelled'): Promise<void> {
+  const at = new Date().toISOString();
+  return updateChangeLog((log) => settleEntries(log, keys, outcome, at));
+}
+
 /**
  * Builds the snapshot and profile together in one parallel fetch, so the
  * profile is not fetched a second time in voiceTurn.
@@ -634,7 +702,7 @@ export async function buildSnapshotWithProfile() {
  * shopping list, this month's and last month's money, the debts and budgets.
  */
 export async function buildSnapshot() {
-  const [{ tasks }, { events }, { items }, { entries }, { debts }, budgets, monthBudgets, profile, { projects }] =
+  const [{ tasks }, { events }, { items }, { entries }, { debts }, budgets, monthBudgets, profile, { projects }, changeLog] =
     await Promise.all([
       api.listTasks(),
       api.listEvents(),
@@ -645,6 +713,7 @@ export async function buildSnapshot() {
       api.getMonthBudgets(),
       storage.getProfile(),
       api.listProjects(),
+      loadChangeLog(),
     ]);
   // A project with work left stays whole in the agenda — its far-off and
   // finished tasks included — because a plan read with holes in it shows a
@@ -703,6 +772,8 @@ export async function buildSnapshot() {
         ...(t.projectId ? { projectId: t.projectId } : {}),
         ...(t.dependsOn?.length ? { dependsOn: t.dependsOn } : {}),
         ...(t.durationMinutes ? { durationMinutes: t.durationMinutes } : {}),
+        // The place an errand belongs to, so she can fit it beside a nearby meeting.
+        ...(t.locationHint ? { locationHint: t.locationHint } : {}),
       })),
     projects: projects
       .filter((p) => openProjects.has(p.id))
@@ -736,7 +807,12 @@ export async function buildSnapshot() {
       name: i.name,
       quantity: i.quantity,
       isBought: i.isBought,
+      note: i.note,
+      // So deleting the event they were bought for can ask about them.
+      ...(i.forEventId ? { forEventId: i.forEventId } : {}),
     })),
+    // What became of the last changes she prepared (approved, cancelled, waiting).
+    recentChanges: changeLog,
     // This month and last, plus every payment still planned (see the helper).
     money: moneyForAssistant(entries, since),
     monthBudgets,
@@ -834,8 +910,20 @@ export async function runAgentTool(
   name: string,
   args: Record<string, unknown>,
   userName?: string,
+  /**
+   * What the user just said, and — for request_checklist only — the tools run
+   * since they began. The server cannot hear the live audio, so this is how it
+   * knows how long the request was and what was already done about it.
+   */
+  context?: { request?: string; calls?: LedgerCall[] },
 ): Promise<{ result: string; actions: VoiceAction[] }> {
-  return postAgent('/tool', { ...(await deviceContext(userName)), name, arguments: args });
+  return postAgent('/tool', {
+    ...(await deviceContext(userName)),
+    name,
+    arguments: args,
+    ...(context?.request ? { request: context.request.slice(0, 8000) } : {}),
+    ...(context?.calls ? { calls: context.calls } : {}),
+  });
 }
 
 /** The agenda as her prompt describes it, for telling her it has changed. */
@@ -966,6 +1054,14 @@ export async function applyActions(actions: VoiceAction[]): Promise<AppliedChang
   /** Series whose occurrences were already saved together, by their first create. */
   const seriesDone = new Set<string>();
 
+  // Groceries for an event: when one request makes exactly one ordinary event
+  // and also puts things on the shopping list, the items are stamped with that
+  // event's id. Cancel the dinner later and she can ask whether the groceries
+  // should go too. The id is minted up front so an item applied before its
+  // event still points at it. Work blocks and series are not "an event" here.
+  const eventMade = eventForGroceries(actions);
+  const linked = eventMade ? { action: eventMade, id: uuid() } : null;
+
   for (const action of actions) {
     const args = action.arguments ?? {};
     try {
@@ -981,10 +1077,13 @@ export async function applyActions(actions: VoiceAction[]): Promise<AppliedChang
             ? args.dependsOn.filter((d): d is string => typeof d === 'string')
             : [];
           const minutes = typeof args.durationMinutes === 'number' ? args.durationMinutes : 0;
+          const place = asString(args.locationHint)?.trim();
           await api.createTask({
             id,
             title,
             ...(notes ? { notes } : {}),
+            // "When I'm near the pharmacy": kept so errands can be fitted into a route.
+            ...(place ? { locationHint: place } : {}),
             // A field of its own now; the entry form reads the old note prefix too.
             ...(priority === 'Low' || priority === 'Medium' || priority === 'High' ? { priority } : {}),
             ...(isoOrUndefined(args.dueAt) ? { dueAt: isoOrUndefined(args.dueAt)! } : {}),
@@ -1116,6 +1215,7 @@ export async function applyActions(actions: VoiceAction[]): Promise<AppliedChang
             quantity: asString(args.quantity) ?? null,
             note: asString(args.note) ?? null,
             category: (asString(args.category) as ShoppingCategory | undefined) ?? null,
+            ...(linked ? { forEventId: linked.id } : {}),
             updatedAt: new Date().toISOString(),
           });
           applied.push({
@@ -1333,7 +1433,8 @@ export async function applyActions(actions: VoiceAction[]): Promise<AppliedChang
             break;
           }
 
-          const id = uuid();
+          // The one event this request made keeps the id its groceries point at.
+          const id = linked && linked.action === action ? linked.id : uuid();
           await api.createEvent({
             id,
             title,

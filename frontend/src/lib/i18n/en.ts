@@ -993,4 +993,10 @@ export const en = {
   'project.waitsFor': 'after: {{names}}',
   'project.formProject': 'Project: {{name}}',
   'project.formWaits': 'Waits for: {{names}}',
+
+  // Work blocks: time set aside for one big job, one row on the approval card
+  'workblocks.verb': 'Work blocks',
+  'workblocks.count': '{{count}} blocks',
+  'workblocks.hours': '{{count}}h',
+  'workblocks.min': '{{count}} min',
 };

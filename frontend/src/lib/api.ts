@@ -147,6 +147,12 @@ export type Task = {
   dependsOn?: string[];
   /** How long the work takes; a due set by a plan is the end of that block. */
   durationMinutes?: number;
+  /**
+   * The place an errand belongs to ("the pharmacy on Herzl"), as the user said
+   * it. The assistant uses it to fit the errand into a day's route, next to a
+   * meeting that is close by (fit_errands).
+   */
+  locationHint?: string;
 };
 
 export type { Project } from './projects';
@@ -220,6 +226,12 @@ export type ShoppingItem = {
   note: string | null;
   category: ShoppingCategory | null;
   isBought: boolean;
+  /**
+   * The event this was added for, when the assistant put both on the list in
+   * one request ("dinner on Friday" and its groceries). Deleting that event
+   * makes her ask whether to take these off too.
+   */
+  forEventId?: string;
   createdAt: string;
   updatedAt: string;
   deletedAt: string | null;
@@ -1398,6 +1410,7 @@ export const api = {
     projectId?: string;
     dependsOn?: string[];
     durationMinutes?: number;
+    locationHint?: string;
   }) => {
     const rows = await readList<Task>(KEYS.tasks);
     // Same id twice is a no-op, keeping the old create-is-idempotent rule.
@@ -1418,6 +1431,7 @@ export const api = {
       ...(t.projectId ? { projectId: t.projectId } : {}),
       ...(t.dependsOn && t.dependsOn.length > 0 ? { dependsOn: t.dependsOn } : {}),
       ...(t.durationMinutes ? { durationMinutes: t.durationMinutes } : {}),
+      ...(t.locationHint?.trim() ? { locationHint: t.locationHint.trim() } : {}),
     };
     await writeList(KEYS.tasks, [task, ...rows]);
     // Reminders are scheduled here rather than in the screens, so a task the
@@ -1618,6 +1632,7 @@ export const api = {
     quantity?: string | null;
     note?: string | null;
     category?: ShoppingCategory | null;
+    forEventId?: string;
     updatedAt: string;
   }) => {
     const rows = await readList<ShoppingItem>(KEYS.shopping);
@@ -1634,6 +1649,7 @@ export const api = {
       // still gets it shelved when the name says where.
       category: i.category ?? guessCategory(i.name),
       isBought: false,
+      ...(i.forEventId ? { forEventId: i.forEventId } : {}),
       createdAt: nowIso(),
       updatedAt: i.updatedAt,
       deletedAt: null,

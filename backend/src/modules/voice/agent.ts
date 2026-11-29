@@ -609,7 +609,7 @@ export const ACTION_TOOLS = [
     function: {
       name: 'confirm_changes',
       description:
-        'The user\'s spoken answer to the changes waiting on their screen for approval. Every change you make (add, move, delete, mark done, money) is held until they approve it; after you prepare one, ask. Call this with approve: true ONLY right after they clearly said yes ("כן", "מאשר", "יאללה"), and with approve: false when they said no. Never on your own.',
+        'The user\'s spoken answer to the changes waiting on their screen for approval. Every change you make (add, move, delete, mark done, money) is held until they approve it; after you prepare one, ask. Call this with approve: true right after any words of agreement ("כן", "אני מאשר", "סבבה", "יאללה", "תשמרי", "go ahead"), and with approve: false when they said no. Never on your own, and never ask them to say a particular word.',
       parameters: {
         type: 'object',
         properties: {
@@ -853,7 +853,11 @@ export const ACTION_TOOLS = [
           },
           startDate: {
             type: 'string',
-            description: 'SPECIFIC MODE only. The user-named start date in YYYY-MM-DD form ("החל מיום שני 2.11.2026" → "2026-11-02"). Occurrences before this date are skipped so the series starts exactly where the user asked.',
+            description: 'Both modes. The date the user said it starts, YYYY-MM-DD ("החל מיום שלישי" → the coming Tuesday\'s date). Nothing is placed before it. Always pass it when they named a starting day.',
+          },
+          restDays: {
+            type: 'number',
+            description: 'GOAL MODE. Days to keep free between sessions (default 1: "with rest days between" → 1; back to back allowed → 0).',
           },
           timesPerWeek: {
             type: 'number',
@@ -1443,6 +1447,7 @@ const ARG_SCHEMAS = {
       .optional(),
     durationMinutes: z.number().positive().max(8 * 60).optional(),
     preferredPeriod: z.enum(['morning', 'afternoon', 'evening', 'any']).optional(),
+    restDays: z.number().int().min(0).max(3).optional(),
     earliestHour: z.number().int().min(0).max(23).optional(),
     latestHour: z.number().int().min(0).max(23).optional(),
     reminderMinutesBefore: z.number().int().min(0).max(1440).optional(),
@@ -3161,7 +3166,7 @@ function addressInTown(address: string, town: string): boolean {
  * The user ticks and taps Delete, and the app deletes exactly that.
  */
 /** More entries than this, with nothing narrowed, and she asks one question first. */
-const MANY_TO_PICK = 12;
+const MANY_TO_PICK = 5;
 
 function answerDeletePicker(
   args: Record<string, unknown>,
@@ -3224,8 +3229,11 @@ function answerDeletePicker(
       needsNarrowing: true,
       count: rows.length,
       instruction:
-        `There are ${rows.length} to choose from — too many for one list. Ask ONE short question to narrow it ` +
-        '("this week, a certain date, or something specific?"), then call present_delete_picker again with the ids that fit, from the agenda. ' +
+        `There are ${rows.length} to choose from. Before showing a list, ask ONE short question to narrow it — ` +
+        (kind === 'events'
+          ? '"from this week, next week, or a certain day?"'
+          : '"from this week, a certain date, or something specific?"') +
+        ' — then call present_delete_picker again with the ids that fit, from the agenda. ' +
         'If they say "all of them", call again with all: true.',
     });
   }
@@ -5011,7 +5019,13 @@ export async function answerPlanRecurringGoal(
     | 'afternoon'
     | 'evening'
     | 'any';
-  const fromDate = today(zone, nowMs);
+  // "Three workouts starting Tuesday" starts on Tuesday, not today. The
+  // search used to begin from today whatever the user said.
+  const todayDate = today(zone, nowMs);
+  const asked = typeof args.startDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(args.startDate)
+    ? args.startDate
+    : null;
+  const fromDate = asked && asked > todayDate ? asked : todayDate;
 
   const events: AvailabilityEvent[] = input.snapshot.events.map((e) => ({
     title: e.title,
@@ -5100,15 +5114,25 @@ export async function answerPlanRecurringGoal(
     });
   }
 
-  // Spread: pick one slot per day, preferring different days before doubling up.
-  const picked: typeof slots = [];
-  const usedDates = new Set<string>();
-  for (const s of slots) {
-    if (picked.length >= timesPerWeek) break;
-    if (usedDates.has(s.date)) continue;
-    picked.push(s);
-    usedDates.add(s.date);
-  }
+  // Spread: one slot per day, with a rest day between when the week has room
+  // for it — three workouts are Tue, Thu, Sat, not Tue, Wed, Thu. Only if
+  // that cannot reach the count are next-door days allowed.
+  const dayNumber = (date: string) => Math.round(Date.parse(`${date}T12:00:00Z`) / 86_400_000);
+  const restDays = typeof args.restDays === 'number' ? Math.max(0, Math.min(3, Math.round(args.restDays))) : 1;
+  const pickSpaced = (gap: number) => {
+    const out: typeof slots = [];
+    const days: number[] = [];
+    for (const s of slots) {
+      if (out.length >= timesPerWeek) break;
+      const n = dayNumber(s.date);
+      if (days.some((d) => Math.abs(d - n) <= gap)) continue;
+      out.push(s);
+      days.push(n);
+    }
+    return out;
+  };
+  let picked: typeof slots = pickSpaced(restDays);
+  if (picked.length < timesPerWeek && restDays > 0) picked = pickSpaced(0);
   // If still short, allow a second slot on days that already have one, but
   // only when we really need the count. This happens on weeks with few free
   // days — better two on Tuesday than silently skipping the goal.

@@ -33,6 +33,7 @@
         "backgroundColor": "#0f172a"
       },
       "package": "com.yayalaish34art.personalassistant",
+      "softwareKeyboardLayoutMode": "pan",
       "permissions": [
         "android.permission.RECORD_AUDIO",
         "android.permission.MODIFY_AUDIO_SETTINGS",

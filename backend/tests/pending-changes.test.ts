@@ -64,9 +64,13 @@ describe('what she is told while it waits', () => {
 });
 
 describe('a spoken yes', () => {
-  it('counts only when it is a clear yes', () => {
-    expect(isClearYes('כן')).toBe(true);
-    expect(isClearYes('כן, תאשרי')).toBe(true);
+  it('counts any words of agreement, not only "yes"', () => {
+    for (const said of ['כן', 'כן, תאשרי', 'אני מאשר', 'מאשרת', 'סבבה', 'יאללה תשמרי', 'טוב, קדימה', 'ok go ahead']) {
+      expect(isClearYes(said)).toBe(true);
+    }
+  });
+
+  it('counts only when there is no "no" in it', () => {
     expect(isClearYes('כן אבל לא את הראשון')).toBe(false);
     expect(isClearYes('מה בוצע?')).toBe(false);
     expect(isClearYes('')).toBe(false);

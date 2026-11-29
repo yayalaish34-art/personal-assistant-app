@@ -163,7 +163,10 @@ export interface RouteResult {
  * The field mask asks for duration and distance only, which keeps both at
  * their base SKU.
  */
-export type TravelMode = 'DRIVE' | 'TRANSIT' | 'WALK';
+export type TravelMode = 'DRIVE' | 'TWO_WHEELER' | 'TRANSIT' | 'BICYCLE' | 'WALK';
+
+/** The modes Google can route with traffic: the ones that share the road with cars. */
+const ROAD_MODES: ReadonlySet<TravelMode> = new Set(['DRIVE', 'TWO_WHEELER']);
 
 export async function googleRoute(
   from: LatLng,
@@ -174,13 +177,15 @@ export async function googleRoute(
     location: { latLng: { latitude: p.latitude, longitude: p.longitude } },
   });
   const mode = opts.mode ?? 'DRIVE';
-  // Traffic is a driving question; a bus timetable or a walk has none.
-  const traffic = mode === 'DRIVE' && opts.traffic;
+  // Traffic is a question for cars and motorbikes; a bus timetable, a bike
+  // or a walk has none, and Google refuses a routing preference for them.
+  const road = ROAD_MODES.has(mode);
+  const traffic = road && opts.traffic;
   const payload: Record<string, unknown> = {
     origin: waypoint(from),
     destination: waypoint(to),
     travelMode: mode,
-    ...(mode === 'DRIVE' ? { routingPreference: traffic ? 'TRAFFIC_AWARE' : 'TRAFFIC_UNAWARE' } : {}),
+    ...(road ? { routingPreference: traffic ? 'TRAFFIC_AWARE' : 'TRAFFIC_UNAWARE' } : {}),
   };
   // Google rejects a departure time in the past; omit it and "now" is used.
   // With traffic, a future one gets Google's forecast for that hour —

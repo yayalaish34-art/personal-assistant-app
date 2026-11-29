@@ -191,6 +191,39 @@ describe('where the trip starts', () => {
   });
 });
 
+describe('a way of going named in the request', () => {
+  it.each([
+    ['car', 'DRIVE', true],
+    ['motorbike', 'TWO_WHEELER', true],
+    ['transit', 'TRANSIT', false],
+    ['bicycle', 'BICYCLE', false],
+    ['walk', 'WALK', false],
+  ] as const)('%s is asked as %s, with traffic only on the road', async (mode, google, traffic) => {
+    useFakeGoogle();
+    const r = await travel({ destination: 'פגישה במנורה מבטחים', mode, departAt: tomorrowAt('08:00') });
+    expect(r.ok).toBe(true);
+    const req = routes()[0]!.body!;
+    expect(req.travelMode).toBe(google);
+    expect(req.routingPreference === 'TRAFFIC_AWARE').toBe(traffic);
+    expect(r.withTraffic).toBe(traffic);
+  });
+
+  it('wins over how they usually go', async () => {
+    useFakeGoogle();
+    await travel(
+      { destination: 'פגישה במנורה מבטחים', mode: 'bicycle' },
+      { profile: profileSchema.parse({ commute: 'transit' }) },
+    );
+    expect(routes()[0]!.body!.travelMode).toBe('BICYCLE');
+  });
+
+  it('without Google, a walk is not timed at a car\'s pace', async () => {
+    const byCar = await travel({ destination: 'פגישה במנורה מבטחים', mode: 'car' });
+    const onFoot = await travel({ destination: 'פגישה במנורה מבטחים', mode: 'walk' });
+    expect(onFoot.estimatedMinutes).toBeGreaterThan(byCar.estimatedMinutes * 3);
+  });
+});
+
 describe('how they get around', () => {
   it('asks for public transport when that is how they commute, with no traffic setting', async () => {
     useFakeGoogle();

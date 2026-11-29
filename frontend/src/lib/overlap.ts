@@ -19,8 +19,12 @@ function isDateOnly(due: Date): boolean {
   return (h === 0 && m === 0) || (h === 23 && m === 59);
 }
 
+/** One thing found in the way: enough to name it and to open it. */
+export type OverlapHit = { id: string; kind: 'event' | 'task'; title: string };
+
 /**
- * The titles of the events and timed tasks that fall inside [startIso, endIso).
+ * What falls inside [startIso, endIso), as ids and kinds as well as titles — the
+ * form uses the id to offer opening the one event that is in the way.
  *
  * The interval is half-open, so an event that ends exactly when the new one
  * starts (or starts exactly when it ends) is back-to-back, not a clash.
@@ -28,24 +32,24 @@ function isDateOnly(due: Date): boolean {
  * A task counts only if it has a real time inside the window and is not done
  * yet — a finished task no longer needs that time.
  */
-export function findOverlap(
+export function findOverlapHits(
   startIso: string,
   endIso: string,
   events: OverlapEvent[],
   ignoreId?: string | null,
   tasks: OverlapTask[] = [],
-): string[] {
+): OverlapHit[] {
   const start = new Date(startIso).getTime();
   const end = new Date(endIso).getTime();
   if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return [];
 
-  const titles: string[] = [];
+  const hits: OverlapHit[] = [];
   for (const e of events) {
     if (ignoreId && e.id === ignoreId) continue;
     const s = new Date(e.startsAt).getTime();
     const f = new Date(e.endsAt).getTime();
     if (!Number.isFinite(s) || !Number.isFinite(f)) continue;
-    if (s < end && f > start) titles.push(e.title);
+    if (s < end && f > start) hits.push({ id: e.id, kind: 'event', title: e.title });
   }
   for (const t of tasks) {
     if (ignoreId && t.id === ignoreId) continue;
@@ -53,7 +57,18 @@ export function findOverlap(
     const due = new Date(t.dueAt);
     const d = due.getTime();
     if (!Number.isFinite(d) || isDateOnly(due)) continue;
-    if (d >= start && d < end) titles.push(t.title);
+    if (d >= start && d < end) hits.push({ id: t.id, kind: 'task', title: t.title });
   }
-  return titles;
+  return hits;
+}
+
+/** The same check, as just the titles. */
+export function findOverlap(
+  startIso: string,
+  endIso: string,
+  events: OverlapEvent[],
+  ignoreId?: string | null,
+  tasks: OverlapTask[] = [],
+): string[] {
+  return findOverlapHits(startIso, endIso, events, ignoreId, tasks).map((h) => h.title);
 }

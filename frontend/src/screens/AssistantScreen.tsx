@@ -366,6 +366,9 @@ export default function AssistantScreen() {
   } =
     useVoiceSession({ userName: name || undefined });
   const [draft, setDraft] = useState('');
+  /** The draft, for timers that outlive the render that set them. */
+  const draftRef = useRef('');
+  draftRef.current = draft;
   /**
    * Typing: the keyboard is up. The orb and the words under it step aside so
    * the thread and the line being typed have the room — with them in place a
@@ -380,6 +383,23 @@ export default function AssistantScreen() {
   // view itself (softwareKeyboardLayoutMode: "pan" in app.json). A guessed
   // lift was tried and stuck the box mid-screen once the keys went away.
   const lift = keyboardLift;
+  const composerRef = useRef<TextInput>(null);
+  /**
+   * Android pans the window only as far as the caret's line, so the text
+   * box's own lower edge stayed under the keys until the first letter, when
+   * placing the caret again panned it the rest of the way. Placing the caret
+   * once the keyboard is up does that straight away. Two tries: the keyboard
+   * takes a moment to finish opening, longer on a slower phone.
+   */
+  const revealComposer = () => {
+    if (Platform.OS !== 'android') return;
+    for (const wait of [250, 600]) {
+      setTimeout(() => {
+        const end = draftRef.current.length;
+        composerRef.current?.setSelection?.(end, end);
+      }, wait);
+    }
+  };
   const typing = lift > 0 || focused;
   // The mic stops sending while the text box is in use or holds a draft. A
   // phone held to type hears the room, and that was taken for the user
@@ -1365,9 +1385,13 @@ export default function AssistantScreen() {
             // Sending keeps the keyboard up, as a chat does: the next line can
             // follow straight on. Dragging the thread is the way out.
             submitBehavior="submit"
+            ref={composerRef}
             // Going to type: the mic stops listening (see `composing`), but she
             // may finish her sentence.
-            onFocus={() => setFocused(true)}
+            onFocus={() => {
+              setFocused(true);
+              revealComposer();
+            }}
             onBlur={() => setFocused(false)}
             editable={state !== 'unavailable' || error === 'microphone'}
           />
@@ -1902,6 +1926,10 @@ const styles = themed(() =>
     },
     composerInput: {
       flex: 1,
+      // The pan that brings the caret into view stops at the caret's line;
+      // this much room under it inside the box is what is left showing above
+      // the keys, so the whole pill reads as above them.
+      ...(Platform.OS === 'android' ? { paddingBottom: 14 } : null),
       // The browser's own focus ring is a hard rectangle inside the pill.
       // Dropping it is normally a sin; here the field *is* the whole pill, which
       // carries its own edge, and the caret says where the typing goes.

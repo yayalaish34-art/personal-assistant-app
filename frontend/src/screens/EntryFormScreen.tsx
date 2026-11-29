@@ -39,7 +39,7 @@ import {
   plusHour,
   to12h,
 } from '../lib/tasks';
-import { findOverlap } from '../lib/overlap';
+import { findOverlapHits, type OverlapHit } from '../lib/overlap';
 import type { RootStackParamList } from '../navigation';
 import {
   colors,
@@ -82,31 +82,65 @@ const SCROLL_FOOT = spacing.xl + spacing.sm;
 const KEYBOARD_GAP = spacing.lg;
 
 /**
- * "X is already at that time — save anyway?" as a yes/no the save can await.
- * The same two-button Alert as delete. On the web, Alert has no buttons to
- * press, so the browser's own confirm stands in rather than leaving the save
- * waiting on a dialog that never shows.
+ * What the person chose when the time they picked is already taken. `move`
+ * saves this event and then opens the one in the way, to be moved.
  */
-function askSaveAnyway(titles: string[]): Promise<boolean> {
+type OverlapChoice = 'save' | 'move' | 'cancel';
+
+/**
+ * "X is already at that time" as a choice the save can await: pick another
+ * time (stay in the form), save anyway, or — when exactly one event is in the
+ * way — save and go move that one. On the web, Alert has no buttons to press,
+ * so the browser's own confirm stands in with just save-anyway or not, rather
+ * than leaving the save waiting on a dialog that never shows.
+ */
+function askOverlapChoice(hits: OverlapHit[], movable: OverlapHit | null): Promise<OverlapChoice> {
   const title = t('form.overlapTitle');
-  const body = t('form.overlapBody', { titles: titles.join(', ') });
+  const titles = hits.map((h) => h.title).join(', ');
   if (Platform.OS === 'web') {
     const confirm = (globalThis as { confirm?: (m: string) => boolean }).confirm;
-    return Promise.resolve(confirm ? confirm(`${title}\n\n${body}`) : true);
+    const body = t('form.overlapBody', { titles });
+    const ok = confirm ? confirm(`${title}\n\n${body}`) : true;
+    return Promise.resolve(ok ? 'save' : 'cancel');
   }
   return new Promise((resolve) => {
     Alert.alert(
       title,
-      body,
+      t('form.overlapBodyChoose', { titles }),
       [
-        { text: t('common.cancel'), style: 'cancel', onPress: () => resolve(false) },
-        { text: t('form.saveAnyway'), onPress: () => resolve(true) },
+        ...(movable
+          ? [
+              {
+                text: t('form.overlapMove', { title: movable.title }),
+                onPress: () => resolve('move' as const),
+              },
+            ]
+          : []),
+        { text: t('form.saveAnyway'), onPress: () => resolve('save') },
+        { text: t('form.overlapChooseTime'), style: 'cancel', onPress: () => resolve('cancel') },
       ],
       // Android lets the dialog be dismissed by tapping outside it; that counts
-      // as Cancel rather than leaving the save hanging.
-      { cancelable: true, onDismiss: () => resolve(false) },
+      // as choosing another time rather than leaving the save hanging.
+      { cancelable: true, onDismiss: () => resolve('cancel') },
     );
   });
+}
+
+/**
+ * The reminder lead times on offer, in minutes before the start. `null` is no
+ * reminder and 0 rings on the start itself.
+ */
+const REMINDER_CHOICES: (number | null)[] = [null, 0, 5, 15, 30, 60, 1440];
+/** A new event rings 15 minutes ahead — what events made by voice have always done. */
+const DEFAULT_REMINDER = 15;
+
+/** The label of one reminder chip. */
+function reminderLabel(minutes: number | null): string {
+  if (minutes === null) return t('form.reminder.none');
+  if (minutes === 0) return t('form.reminder.atStart');
+  if (minutes === 60) return t('form.reminder.hour');
+  if (minutes === 1440) return t('form.reminder.day');
+  return t('form.reminder.minutes', { minutes });
 }
 
 export default function EntryFormScreen() {
@@ -125,6 +159,10 @@ export default function EntryFormScreen() {
   const [time, setTime] = useState('');
   /** Events only. Left blank on a new event, which then runs an hour. */
   const [endTime, setEndTime] = useState('');
+  /** Events only. Where it is, as typed; blank is no place. */
+  const [address, setAddress] = useState('');
+  /** Events only. Minutes ahead of the start to ring; null is no reminder. */
+  const [reminder, setReminder] = useState<number | null>(DEFAULT_REMINDER);
   const [saving, setSaving] = useState(false);
 
   // The save disc breathes once there is something to save — a title is the
@@ -257,6 +295,8 @@ export default function EntryFormScreen() {
           setDate(toDateStr(start));
           setTime(toTimeStr(start));
           setEndTime(toTimeStr(new Date(row.endsAt)));
+          setAddress(row.location ?? '');
+          setReminder(row.reminderMinutesBefore ?? null);
         }
       } catch {
         /* a row that vanished leaves an empty form rather than an error */
@@ -285,6 +325,8 @@ export default function EntryFormScreen() {
       const id = editingId ?? uuid();
       const updatedAt = nowIso();
       const notes = withPriority(body, priority);
+      /** The clashing event to open once this one is saved, if asked. */
+      let moveNext: string | null = null;
 
       if (isTask) {
         // An undated task is valid: startAt and dueAt are both nullable.
@@ -321,37 +363,60 @@ export default function EntryFormScreen() {
         // Something else already in that time is allowed — two things can
         // share an hour on purpose — but it should never happen by accident,
         // so ask first. A failed read of the day must not block the save.
-        let clashes: string[] = [];
+        let clashes: OverlapHit[] = [];
         try {
           const day = await api.agendaForDate(date.trim());
-          clashes = findOverlap(startsAt, endsAt, day.events, editingId, day.tasks);
+          clashes = findOverlapHits(startsAt, endsAt, day.events, editingId, day.tasks);
         } catch {
           clashes = [];
         }
+        // Only one event in the way can be offered to move; with several there
+        // is no telling which the person means.
+        const inTheWay = clashes.filter((c) => c.kind === 'event');
         if (clashes.length) {
-          const goAhead = await askSaveAnyway(clashes);
-          if (!goAhead) {
+          const choice = await askOverlapChoice(
+            clashes,
+            inTheWay.length === 1 ? inTheWay[0] : null,
+          );
+          if (choice === 'cancel') {
             setSaving(false);
             return;
           }
+          if (choice === 'move') moveNext = inTheWay[0].id;
         }
+        const place = address.trim();
         if (isEditing) {
-          await api.updateEvent(id, { title: title.trim(), note: notes, startsAt, endsAt, updatedAt });
+          // The place goes as typed: `updateEvent` forgets the saved
+          // coordinates when it differs and looks the new ones up, and clearing
+          // the field saves no place. It also reschedules the reminder.
+          await api.updateEvent(id, {
+            title: title.trim(),
+            note: notes,
+            location: place || null,
+            startsAt,
+            endsAt,
+            reminderMinutesBefore: reminder,
+            updatedAt,
+          });
         } else {
           await api.createEvent({
             id,
             title: title.trim(),
             note: notes,
+            location: place || undefined,
             startsAt,
             endsAt,
-            reminderMinutesBefore: 15,
+            reminderMinutesBefore: reminder,
             updatedAt,
           });
         }
       }
       if (!isEditing) await storage.bumpEntryCount();
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      navigation.goBack();
+      // "Move that one": this form is swapped for the other event's, so back
+      // from it lands on the calendar, not on a form that is already saved.
+      if (moveNext) navigation.replace('EntryForm', { kind: 'event', id: moveNext });
+      else navigation.goBack();
     } catch (e) {
       Alert.alert(t('form.saveFailed'), (e as Error).message);
     } finally {
@@ -573,6 +638,22 @@ export default function EntryFormScreen() {
           />
         </Entrance>
 
+        {/* ── Address (events only) ── Looked up in the background once saved,
+            which is what lets the reminder work out when to leave. */}
+        {!isTask ? (
+          <Entrance delay={at(5)} from={RISE}>
+            <Text style={[styles.label, align]}>{t('form.address')}</Text>
+            <Field
+              value={address}
+              onChangeText={setAddress}
+              onFocus={onFieldFocus}
+              placeholder={t('form.addressPlaceholder')}
+              style={align}
+              returnKeyType="done"
+            />
+          </Entrance>
+        ) : null}
+
         {/* Dates and times are picked from a sheet, never typed: the date at
             the start of the row, its time after it. A task can carry a start
             as well as a due date; an event's start lives in the next group. */}
@@ -683,8 +764,45 @@ export default function EntryFormScreen() {
           </Entrance>
         ) : null}
 
+        {/* ── Reminder (events only) ── How long before the start it rings. A
+            value this list doesn't offer (set by voice, say) gets a chip of its
+            own, so opening and saving never silently changes it. */}
+        {!isTask ? (
+          <Entrance delay={at(7)} from={RISE}>
+            <Text style={[styles.label, align]}>{t('form.reminder')}</Text>
+            <View style={[styles.reminderWrap, row]}>
+              {(reminder !== null && !REMINDER_CHOICES.includes(reminder)
+                ? [...REMINDER_CHOICES, reminder]
+                : REMINDER_CHOICES
+              ).map((m) => {
+                const active = reminder === m;
+                return (
+                  <Pressable
+                    key={m === null ? 'none' : m}
+                    onPress={() => {
+                      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                      setReminder(m);
+                    }}
+                    style={({ pressed }) => [
+                      styles.reminderChip,
+                      active && styles.reminderChipOn,
+                      pressed && styles.pressedDim,
+                    ]}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: active }}
+                  >
+                    <Text style={[styles.reminderText, active && styles.reminderTextOn]}>
+                      {reminderLabel(m)}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </Entrance>
+        ) : null}
+
         {/* ── Priority ── */}
-        <Entrance delay={at(7)} from={RISE}>
+        <Entrance delay={at(isTask ? 7 : 8)} from={RISE}>
           <Text style={[styles.label, align]}>{t('form.priority')}</Text>
           <View style={[styles.rowGap, row]}>
             {(Object.keys(PRIORITY_COLORS) as Priority[]).map((p) => {
@@ -736,7 +854,7 @@ export default function EntryFormScreen() {
         </Entrance>
 
         <View style={{ height: spacing.lg }} />
-        <Entrance delay={at(8)} from={RISE}>
+        <Entrance delay={at(isTask ? 8 : 9)} from={RISE}>
           <Button label={cta} onPress={save} loading={saving} />
         </Entrance>
       </ScrollView>
@@ -835,6 +953,24 @@ const styles = themed(() =>
     timeCol: { flex: 1 },
     /** `rowGap` without its margin, for a row with a warning under it. */
     rowGapInner: { flexDirection: 'row', gap: 10 },
+
+    // ── Reminder ──
+    /** The chips wrap onto a second line rather than squeezing seven into one. */
+    reminderWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: spacing.md },
+    /** Glass until chosen, then the app's blue. */
+    reminderChip: {
+      minHeight: 40,
+      paddingHorizontal: 14,
+      alignItems: 'center',
+      justifyContent: 'center',
+      borderRadius: 14,
+      backgroundColor: NIGHT.card,
+      borderWidth: 1,
+      borderColor: NIGHT.line,
+    },
+    reminderChipOn: { backgroundColor: NIGHT.blue[1], borderColor: NIGHT.blue[1] },
+    reminderText: { ...font(600), fontSize: 14, color: colors.textMuted },
+    reminderTextOn: { ...font(700), color: colors.primaryText },
 
     // ── Priority ──
     /**

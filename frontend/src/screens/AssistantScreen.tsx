@@ -375,29 +375,11 @@ export default function AssistantScreen() {
    * Android resizes the window on its own and only the focus is needed.
    */
   const [focused, setFocused] = useState(false);
-  const { height: windowHeight } = useWindowDimensions();
-  /**
-   * Android, drawn edge to edge, neither shrinks the window for the keyboard
-   * nor — with nothing re-laid out — tells React Native it is up, so the
-   * measured lift stays 0 and the text box sat under the keys. When the box
-   * has focus and no keyboard was reported, it is lifted by a typical
-   * keyboard's height; a real measurement, when one comes, wins. (The next
-   * native build also pans the window itself — app.json — which only moves
-   * a field that is still covered.)
-   */
-  const [guessLift, setGuessLift] = useState(0);
-  useEffect(() => {
-    if (Platform.OS !== 'android' || !focused) {
-      setGuessLift(0);
-      return;
-    }
-    const timer = setTimeout(() => {
-      setGuessLift(Math.round(windowHeight * 0.4));
-      scrollRef.current?.scrollToEnd({ animated: true });
-    }, 250);
-    return () => clearTimeout(timer);
-  }, [focused, windowHeight]);
-  const lift = keyboardLift > 0 ? keyboardLift : guessLift;
+  // Android drawn edge to edge does not report the keyboard to React Native,
+  // so nothing here can measure it; the window pans the focused box into
+  // view itself (softwareKeyboardLayoutMode: "pan" in app.json). A guessed
+  // lift was tried and stuck the box mid-screen once the keys went away.
+  const lift = keyboardLift;
   const typing = lift > 0 || focused;
   // The mic stops sending while the text box is in use or holds a draft. A
   // phone held to type hears the room, and that was taken for the user

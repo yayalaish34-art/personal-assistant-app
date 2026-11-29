@@ -827,6 +827,16 @@ Response `200`:
   Shopping actions still contain no price field; client price estimates are
   opt-in and never prefill an actual expense.
 
+- `2026-11-29` — Monthly budget and planned payments (not breaking). `snapshot`
+  gains optional `monthBudgets` (`{ "YYYY-MM": amount }`) and each `money` row an
+  optional `status: "paid" | "planned"` (missing = paid; planned rows are due on
+  `date`, never counted as spent). New tools: `set_monthly_budget { month,
+  amount }` (0 clears), `mark_paid { id, matchTitle, date? }` (both held for
+  approval on the device) and `budget_status { month? }` (answered on the
+  server from the snapshot; pushes a `present_summary` card).
+  `add_money_entry` gains `status`; a future date without `status: "planned"`
+  is refused. Old clients ignore the new fields and tools.
+
 - `2026-09-17` — The voice assistant sees the shopping list, money and debts.
   `snapshot` gains optional `shopping`, `money`, `debts`, `budgets` and
   `currency` (all default to empty — not breaking). New actions:

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type OpenAI from 'openai';
 
@@ -7,6 +8,7 @@ import { logger } from '../../lib/logger.js';
 import { reviewSchedule, type KnownEvent, type ProposedEvent } from './schedule.js';
 import { findTime, fromLocal, today, type AvailabilityEvent } from './availability.js';
 import { toZonedIso } from './slots.js';
+import { planSeries } from './recurrence.js';
 import {
   geocode,
   geocodePlace,
@@ -23,6 +25,15 @@ import {
 import type { TravelMode as RouteMode } from '../maps/google.js';
 import { classifyErrand } from './errand-classifier.js';
 import { CATEGORY_OSM_TAGS } from './places-index.js';
+import {
+  BUDGET_ARG_SCHEMAS,
+  BUDGET_TOOLS,
+  answerBudgetStatus,
+  describeBudgetAndPlanned,
+  paidRows,
+  reviewMarkPaid,
+  reviewMoneyEntryDate,
+} from './budget.js';
 
 /**
  * The one way past the "too close to an event with no place" check. Only
@@ -51,6 +62,9 @@ const CONFIRMED_TIGHT_HELP =
 
 const CONFIRMED_PAST_HELP =
   'Set true ONLY when you already told the user this time has already passed and they explicitly said to record it at that time anyway. Never set it on a first attempt.';
+
+const WHOLE_SERIES_HELP =
+  'Only for an event marked "(repeats — one occurrence of a series)" in the agenda. By default a change or a deletion touches just that one occurrence. Set true ONLY when the user said it is for the whole series — "every Tuesday from now on", "cancel the whole thing", "stop the weekly workout": then it applies to that occurrence and all the later ones. Never set it for "this Tuesday", "next week\'s one" or "just this time".';
 
 /** Every category the local snapshot knows, so the tool can ask for any of them. */
 const NEARBY_CATEGORIES = Object.keys(CATEGORY_OSM_TAGS) as [string, ...string[]];
@@ -102,6 +116,8 @@ export const snapshotSchema = z.object({
         locationLat: z.number().finite().min(-90).max(90).nullish(),
         locationLng: z.number().finite().min(-180).max(180).nullish(),
         locationPlaceId: z.string().max(300).nullish(),
+        /** One occurrence of a repeating event (the device keeps the series). */
+        repeats: z.boolean().optional(),
       }),
     )
     .max(200)
@@ -130,10 +146,17 @@ export const snapshotSchema = z.object({
         amount: z.number().finite(),
         date: z.string(),
         category: z.string().nullish(),
+        /**
+         * 'planned' = due on `date` and not paid yet. Missing = paid, which is
+         * what every older install sends. Planned rows never count as spent.
+         */
+        status: z.enum(['paid', 'planned']).nullish(),
       }),
     )
     .max(400)
     .default([]),
+  /** The overall budget per month, `{ 'YYYY-MM': amount }`. */
+  monthBudgets: z.record(z.string(), z.number().finite()).optional(),
   /** Money owed either way. */
   debts: z
     .array(
@@ -354,7 +377,7 @@ export const ACTION_TOOLS = [
     function: {
       name: 'add_money_entry',
       description:
-        'Record money that came in or went out, when the user says they earned, spent or paid something.',
+        'Record money that came in or went out, when the user says they earned, spent or paid something. A payment still to come — a bill that is due, rent next month, "I have to pay the supplier 600 on the 3rd" — is recorded with status "planned" and its due date: it has NOT been paid, and it is counted against the monthly budget but not as spent.',
       parameters: {
         type: 'object',
         properties: {
@@ -363,7 +386,14 @@ export const ACTION_TOOLS = [
           amount: { type: 'number', description: 'A positive number. `kind` carries the direction.' },
           date: {
             type: 'string',
-            description: 'YYYY-MM-DD. Defaults to today when the user did not say.',
+            description:
+              'YYYY-MM-DD. The day it was paid — or, for a planned payment, the day it is due (required then). Defaults to today for a payment that already happened and the user gave no day.',
+          },
+          status: {
+            type: 'string',
+            enum: ['paid', 'planned'],
+            description:
+              '"planned" for money that is due in the future or not paid yet; "paid" (the default) for money that already moved.',
           },
           category: {
             type: 'string',
@@ -389,6 +419,8 @@ export const ACTION_TOOLS = [
       },
     },
   },
+  // set_monthly_budget, mark_paid, budget_status — defined in budget.ts.
+  ...BUDGET_TOOLS,
   {
     type: 'function' as const,
     function: {
@@ -479,7 +511,7 @@ export const ACTION_TOOLS = [
     function: {
       name: 'create_savings_goal',
       description:
-        'Create a savings target the user wants to track — "I want to save 30,000 by October" / "לחסוך 10,000 שקל עד סוף השנה". Reconciles with the money snapshot (recent income minus expenses) to compute a monthly pace, flags whether the pace is realistic, and auto-renders a summary card. Returns stored goal state. Do not use this for a one-off expense or a task; use it only for an explicit savings target with an amount and a deadline.',
+        'Create a savings target the user wants to track — "I want to save 30,000 by October" / "לחסוך 10,000 שקל עד סוף השנה". Reconciles with the money snapshot (recent income minus expenses) to compute a monthly pace, flags whether the pace is realistic, and auto-renders a summary card. Returns stored goal state. Do not use this for a one-off expense or a task, and never for a spending budget for a month ("a December budget of 8,000" is set_monthly_budget); use it only for an explicit savings target with an amount and a deadline.',
       parameters: {
         type: 'object',
         properties: {
@@ -827,7 +859,7 @@ export const ACTION_TOOLS = [
     function: {
       name: 'plan_recurring_goal',
       description:
-        "Turn a recurring plan into REAL CALENDAR EVENTS in one call. Two modes:\n\n(A) SPECIFIC MODE — user named exact weekdays and a clock time ('every Monday at seven', 'כל יום שני בשעה 19', 'שני רביעי שישי ב-20:00'): pass `weekdays` + `timeOfDay` + `durationMinutes`. The handler creates one event per named weekday for the next `weeksAhead` weeks (default 2), at exactly the time given, no free-window search. If the user named days but no time, still pass `weekdays` without `timeOfDay`: nothing is created and you are told to ask for the time.\n\n(B) GOAL MODE — user named a count per week with no specific day ('three workouts this week', 'study four evenings'): pass `timesPerWeek` + optional `preferredPeriod`, and `earliestHour`/`latestHour` when the user bounded the hours ('not before 9' → earliestHour 9, 'done by 20:00' → latestHour 20). The handler searches free windows and picks that many non-adjacent slots inside those bounds.\n\nIn BOTH modes the handler prepares the calendar events and they wait on the user's screen for approval. Before calling: if the user did not give the days and the time, ask (for a pattern like '3 workouts with rest days', propose days and times in words and ask). After this returns, say in one sentence what you prepared and ask them to approve; do NOT call create_event for the same slots.",
+        "Turn a recurring plan into REAL CALENDAR EVENTS in one call. Two modes:\n\n(A) SPECIFIC MODE — a REPEATING SERIES. The user named exact weekdays and a clock time ('every Monday at seven', 'כל יום שני בשעה 19', 'שני רביעי שישי ב-20:00', 'a permanent weekly plan'): pass `weekdays` + `timeOfDay` + `durationMinutes`. OR a day of the month ('rent on the 10th', 'every 1st at 9', 'ב-10 לחודש'): pass `monthDay` (1-31) + `timeOfDay`; it starts this month if that day is still ahead, else next month, and a day a short month lacks (30 in February) falls on that month's last day. Either way ONE series is made — weekly ones 12 weeks ahead, monthly ones 12 months ahead — and the app keeps it going by itself, so it never ends unless the user gave an end: then pass `untilDate`. Never make a plain create_event per date for something that repeats. At exactly the time given, no free-window search. If the user named days but no time, still pass `weekdays`/`monthDay` without `timeOfDay`: nothing is created and you are told to ask for the time.\n\n(B) GOAL MODE — user named a count per week with no specific day ('three workouts this week', 'study four evenings'): pass `timesPerWeek` + optional `preferredPeriod`, and `earliestHour`/`latestHour` when the user bounded the hours ('not before 9' → earliestHour 9, 'done by 20:00' → latestHour 20). The handler searches free windows and picks that many non-adjacent slots inside those bounds.\n\nIn BOTH modes the handler prepares the calendar events and they wait on the user's screen for approval. Before calling: if the user did not give the days and the time, ask (for a pattern like '3 workouts with rest days', propose days and times in words and ask; once they agree on the days and a time, and the plan is ongoing, make it with SPECIFIC MODE so it repeats). After this returns, say in one sentence what will repeat ('every Tuesday and Thursday at 19:00, ongoing' / 'every 10th at 09:00') and ask them to approve; do NOT call create_event for the same slots.",
       parameters: {
         type: 'object',
         properties: {
@@ -845,11 +877,15 @@ export const ACTION_TOOLS = [
           },
           timeOfDay: {
             type: 'string',
-            description: 'SPECIFIC MODE only. The clock time the user named, in 24h "HH:MM" format (e.g. "20:00", "09:30"). Required with weekdays.',
+            description: 'SPECIFIC MODE only. The clock time the user named, in 24h "HH:MM" format (e.g. "20:00", "09:30"). Required with weekdays or monthDay.',
           },
-          weeksAhead: {
+          monthDay: {
             type: 'number',
-            description: 'SPECIFIC MODE only. How many weeks of occurrences to create. Default 2.',
+            description: 'SPECIFIC MODE, monthly. The day of the month (1-31) it repeats on — "the 10th" → 10. Use instead of weekdays; needs timeOfDay. Day 29-31 falls on the last day of a shorter month.',
+          },
+          untilDate: {
+            type: 'string',
+            description: 'SPECIFIC MODE only. YYYY-MM-DD, the last day it repeats — only when the user gave an end ("until the end of January", "for the next 6 weeks"). Omit for something ongoing: it then has no end.',
           },
           startDate: {
             type: 'string',
@@ -1212,6 +1248,7 @@ export const ACTION_TOOLS = [
           endsAt: { type: 'string' },
           note: { type: 'string' },
           location: { type: 'string', description: 'Where it happens, if that is changing.' },
+          wholeSeries: { type: 'boolean', description: WHOLE_SERIES_HELP },
           confirmedTight: { type: 'boolean', description: CONFIRMED_TIGHT_HELP },
           confirmedPast: { type: 'boolean', description: CONFIRMED_PAST_HELP },
         },
@@ -1230,6 +1267,7 @@ export const ACTION_TOOLS = [
         properties: {
           id: { type: 'string' },
           matchTitle: { type: 'string', description: MATCH_TITLE_HELP },
+          wholeSeries: { type: 'boolean', description: WHOLE_SERIES_HELP },
         },
         required: ['id', 'matchTitle'],
       },
@@ -1297,7 +1335,11 @@ const ARG_SCHEMAS = {
         'other',
       ])
       .optional(),
+    // Missing = paid. 'planned' = due on `date`, not paid yet.
+    status: z.enum(['paid', 'planned']).optional(),
   }),
+  // set_monthly_budget, mark_paid, budget_status — defined in budget.ts.
+  ...BUDGET_ARG_SCHEMAS,
   check_shopping_item: z.object({ id: z.string().min(1), matchTitle: z.string().min(1) }),
   remove_shopping_item: z.object({ id: z.string().min(1), matchTitle: z.string().min(1) }),
   delete_money_entry: z.object({ id: z.string().min(1), matchTitle: z.string().min(1) }),
@@ -1459,7 +1501,15 @@ const ARG_SCHEMAS = {
       .string()
       .regex(/^(?:[01]?\d|2[0-3]):[0-5]\d$/, 'HH:MM 24h clock time')
       .optional(),
-    weeksAhead: z.number().int().min(1).max(8).optional(),
+    // Not offered to the model any more (a series has no end unless
+    // `untilDate`); kept so an older caller's value still parses. It only caps
+    // how many weeks are made at once.
+    weeksAhead: z.number().int().min(1).max(12).optional(),
+    monthDay: z.number().int().min(1).max(31).optional(),
+    untilDate: z
+      .string()
+      .regex(/^\d{4}-\d{2}-\d{2}$/, 'YYYY-MM-DD')
+      .optional(),
     startDate: z
       .string()
       .regex(/^\d{4}-\d{2}-\d{2}$/, 'YYYY-MM-DD')
@@ -1539,10 +1589,15 @@ const ARG_SCHEMAS = {
     endsAt: isoString.optional(),
     note: z.string().optional(),
     location: z.string().max(120).optional(),
+    wholeSeries: z.boolean().optional(),
     confirmedTight: z.boolean().optional(),
     confirmedPast: z.boolean().optional(),
   }),
-  delete_event: z.object({ id: z.string().min(1), matchTitle: z.string().min(1) }),
+  delete_event: z.object({
+    id: z.string().min(1),
+    matchTitle: z.string().min(1),
+    wholeSeries: z.boolean().optional(),
+  }),
 } as const;
 
 export type ActionName = keyof typeof ARG_SCHEMAS;
@@ -1563,6 +1618,7 @@ const ID_SOURCE: Partial<Record<ActionName, IdSource>> = {
   check_shopping_item: 'shopping',
   remove_shopping_item: 'shopping',
   delete_money_entry: 'money',
+  mark_paid: 'money',
   settle_debt: 'debts',
 };
 
@@ -1789,7 +1845,7 @@ export function describeSnapshot(snapshot: Snapshot, timezone: string, now?: Dat
           const over = nowMs !== undefined && Number.isFinite(endMs) && endMs <= nowMs;
           return `- [${e.id}] ${e.title} — ${when(e.startsAt)}${end ? `–${end}` : ''}${
             over ? ' (already over)' : ''
-          }${e.location ? ` — at ${e.location}` : ''}${e.note ? ` — ${e.note}` : ''}`;
+          }${e.repeats ? ' (repeats — one occurrence of a series)' : ''}${e.location ? ` — at ${e.location}` : ''}${e.note ? ` — ${e.note}` : ''}`;
         })
         .join('\n')
     : '- (none)';
@@ -1829,7 +1885,8 @@ export function describeHousehold(snapshot: Snapshot, timezone: string, now: Dat
   const months = [monthOf(now, timezone), monthOf(now, timezone, 1)];
   const summary = months
     .map((month, i) => {
-      const rows = snapshot.money.filter((m) => m.date.startsWith(month));
+      // Planned payments have not happened: they are listed on their own below.
+      const rows = paidRows(snapshot).filter((m) => m.date.startsWith(month));
       const income = rows.filter((r) => r.kind === 'income').reduce((s, r) => s + r.amount, 0);
       const spent = rows.filter((r) => r.kind === 'expense').reduce((s, r) => s + r.amount, 0);
       const byCat = new Map<string, number>();
@@ -1849,7 +1906,7 @@ export function describeHousehold(snapshot: Snapshot, timezone: string, now: Dat
     })
     .join('\n');
 
-  const recent = snapshot.money
+  const recent = paidRows(snapshot)
     .filter((m) => m.date.startsWith(months[0]!))
     .sort((a, b) => b.date.localeCompare(a.date))
     .slice(0, 40)
@@ -1874,7 +1931,12 @@ export function describeHousehold(snapshot: Snapshot, timezone: string, now: Dat
 
   return [
     `SHOPPING LIST:\n${shopping}`,
-    `MONEY (already added up — quote these totals, never add figures yourself):\n${summary}\nThis month's entries:\n${recent || '- (none)'}`,
+    `MONEY (already added up — quote these totals, never add figures yourself):\n${summary}\nThis month's entries:\n${recent || '- (none)'}` +
+      // The monthly budget and the payments still to come: planned rows are not
+      // in the totals above, and the model must never fold them in itself.
+      (describeBudgetAndPlanned(snapshot, timezone, now)
+        ? `\n\n${describeBudgetAndPlanned(snapshot, timezone, now)}`
+        : ''),
     `OPEN DEBTS:\n${debts}`,
   ].join('\n\n');
 }
@@ -2070,10 +2132,19 @@ export function buildSystemPrompt(input: {
     '  "proceed?", DO.',
     '- RECURRING AND MULTI-SLOT in one call. For "every Monday at 8", "three',
     '  workouts a week", "study four evenings", "weekly team call" — call',
-    '  plan_recurring_goal (or several create_event in the same reply, one',
-    '  per occurrence of the first ~2 weeks). plan_recurring_goal CREATES the',
-    '  events itself; after it returns, do NOT call create_event for the same',
-    '  slots, do NOT re-propose. Say what you prepared and ask for approval.',
+    '  plan_recurring_goal. "Every 10th of the month", "rent on the 1st",',
+    '  "every Tuesday and Thursday" are SERIES: pass monthDay (or weekdays) +',
+    '  timeOfDay and the app makes and keeps the whole series going; never',
+    '  several create_event calls for something that repeats. plan_recurring_goal',
+    '  CREATES the events itself; after it returns, do NOT call create_event',
+    '  for the same slots, do NOT re-propose. Say WHAT WILL REPEAT ("every',
+    '  Tuesday and Thursday at 19:00, ongoing" / "every 10th at 09:00") and',
+    '  that it waits for approval.',
+    '- ONE OCCURRENCE OR THE WHOLE SERIES. An agenda line marked "(repeats —',
+    '  one occurrence of a series)" is one of a series. update_event and',
+    '  delete_event touch only that occurrence unless the user said it is for',
+    '  all of them ("from now on", "cancel the whole thing"): then pass',
+    '  wholeSeries: true. If it is unclear, ask which one they mean.',
     '- SUMMARIES ARE A TOOL, NOT A SENTENCE. "סכמי לי את היום", "how did the',
     '  day go", "what did I get done" → call end_of_day. "סיכום שבועי",',
     '  "how was my week" → call weekly_summary. Reading the counts aloud',
@@ -2114,6 +2185,19 @@ export function buildSystemPrompt(input: {
     '  is remove_shopping_item. "What do I need to buy?" is answered from the list.',
     '- Use add_money_entry when they say they earned, spent or paid something.',
     '  The amount is always positive; `kind` says which way it went.',
+    '- PLANNED vs PAID: a payment that is still to come — a bill that is due,',
+    '  rent next month, "I have to pay the supplier 600 on the 3rd" — is',
+    '  add_money_entry with status "planned" and its due date. It has NOT been',
+    '  paid: say "planned" or "due on <date>", never "spent", and never say a',
+    '  balance or budget "went down" because of it. When the user says they',
+    '  paid one, call mark_paid with its id from PLANNED PAYMENTS.',
+    '- A BUDGET FOR A MONTH ("תקציב לדצמבר 8,000", "a budget of 8,000 for',
+    '  December") is set_monthly_budget — never create_savings_goal, never a',
+    '  task. A savings goal is only "I want to SAVE N by a date".',
+    '- "HOW MUCH IS LEFT" ("כמה נשאר לי", "am I within budget", "what is still',
+    '  to pay") is budget_status — its figures are computed in code and a card',
+    '  is shown. Quote them exactly; NEVER subtract or add up the budget, the',
+    '  paid and the planned amounts yourself.',
     '- "Dan owes me 200" or "I owe mum 50" is add_debt; "Dan paid me back" is',
     '  settle_debt. A mistaken income or expense is removed with delete_money_entry.',
     '- Questions about money — how much was spent, on what, against which',
@@ -2241,8 +2325,10 @@ export function buildSystemPrompt(input: {
     '  reply. It picks the slots AND CREATES THE CALENDAR EVENTS in one call.',
     '  You do NOT call create_event after. The events wait for the user\'s',
     '  approval: say in one short sentence what you prepared and ask, e.g.',
-    '  "I put workouts on Monday, Wednesday and Friday at eight, with a',
-    '  thirty-minute heads-up." Pass reminderMinutesBefore if the user asked',
+    '  "I set up workouts every Monday, Wednesday and Friday at eight, ongoing,',
+    '  with a thirty-minute heads-up — approve?" A weekly plan the user calls',
+    '  permanent or ongoing is a series (weekdays + timeOfDay), not one week.',
+    '  Pass reminderMinutesBefore if the user asked',
     '  for a lead ("remind me 30 min before" → reminderMinutesBefore: 30).',
     '- BATCHING BY AREA: when the user asks what the week looks like, when',
     '  they add a second thing in a city that already appears, or when they',
@@ -2426,7 +2512,7 @@ const ROUND_TIMEOUT_MS = 25_000;
  *
  * Only the clearest patterns are matched. Anything ambiguous stays `auto`.
  */
-function detectForcedTool(text: string): string | null {
+export function detectForcedTool(text: string): string | null {
   const t = text.toLowerCase();
 
   // Recurring plans — Hebrew and English, with named weekdays or an N-times
@@ -2469,7 +2555,21 @@ function detectForcedTool(text: string): string | null {
     /כמה\s+נשאר\s+(?:לי\s+)?בתקציב|כמה\s+נשאר\s+(?:לי\s+)?השבוע|כמה\s+(?:יש\s+לי\s+)?בתקציב|האם\s+אני\s+בתקציב/.test(t) ||
     /how\s+much\s+(?:is\s+)?left\s+in\s+(?:my\s+)?budget|am\s+i\s+(?:over|within)\s+budget/i.test(t)
   ) {
-    return 'budget_alert';
+    return 'budget_status';
+  }
+
+  // A budget for a month — "תקציב לדצמבר 8,000", "a budget of 8,000 for
+  // December". Forced because it kept being heard as a savings goal. Never a
+  // question ("how much is left in the December budget"), and it needs a number.
+  const monthWords =
+    '(?:ינואר|פברואר|מרץ|מרס|אפריל|מאי|יוני|יולי|אוגוסט|ספטמבר|אוקטובר|נובמבר|דצמבר|january|february|march|april|may|june|july|august|september|october|november|december)';
+  if (
+    /\d/.test(t) &&
+    !/כמה|\?|how\s+much|what|האם|\bam\s+i\b/.test(t) &&
+    (new RegExp(`תקציב\\s+(?:חודשי\\s+)?(?:של\\s+|ל|ב)?${monthWords}`).test(t) ||
+      new RegExp(`${monthWords}\\s+budget|budget\\s+(?:of\\s+[\\d,.]+\\s*\\S*\\s+)?(?:for|in)\\s+${monthWords}`, 'i').test(t))
+  ) {
+    return 'set_monthly_budget';
   }
 
   // Savings goal — "I want to save N by date".
@@ -2663,6 +2763,12 @@ export async function executeToolCall(
       return answered(await answerReplanRemainder(args, input));
     case 'budget_alert':
       return answered(answerBudgetAlert(args, input, actions));
+    case 'budget_status':
+      // No monthly budget and nothing planned, but category budgets exist:
+      // the pacing check is the better answer, as it was before.
+      return answered(
+        answerBudgetStatus(args, input, actions) ?? answerBudgetAlert(args, input, actions),
+      );
     case 'weekly_summary':
       return answered(answerWeeklySummary(args, input, actions));
     case 'spending_trends':
@@ -2683,6 +2789,13 @@ export async function executeToolCall(
     ? reviewPastTime(outcome.action, input.now.getTime(), input.timezone)
     : null;
   if (past) return answered(past);
+
+  // A payment dated in the future has not been paid: say "planned", or ask
+  // for the due date.
+  const futureMoney = outcome.action
+    ? reviewMoneyEntryDate(outcome.action, input.timezone, input.now.getTime())
+    : null;
+  if (futureMoney) return answered(futureMoney);
 
   // Two tasks at one time, or a task in the middle of a meeting: asked about,
   // not added. Events get the same from reviewProposedTime below.
@@ -3965,7 +4078,7 @@ export function answerSpendingTrends(
 
   const byCat = (month: string) => {
     const totals = new Map<string, number>();
-    for (const r of input.snapshot.money) {
+    for (const r of paidRows(input.snapshot)) {
       if (r.kind !== 'expense') continue;
       if (!r.date.startsWith(month)) continue;
       const key = r.category ?? 'uncategorised';
@@ -4075,15 +4188,31 @@ export function answerUpcomingDebits(
   const cur = input.snapshot.currency ? ` ${input.snapshot.currency}` : '';
   const amt = (n: number) => `${Math.round(n * 100) / 100}${cur}`;
 
-  const expenses = input.snapshot.money
+  const expenses = paidRows(input.snapshot)
     .filter((m) => m.kind === 'expense')
     .filter((m) => /^\d{4}-\d{2}-\d{2}$/.test(m.date));
+
+  // Payments the user already planned, with their due date: exact, not a
+  // projection. Never part of the projected total below.
+  const horizonDay = today(input.timezone, input.now.getTime() + horizon * 24 * 60 * 60 * 1000);
+  const plannedPayments = input.snapshot.money
+    .filter((m) => m.status === 'planned' && m.kind === 'expense' && m.date <= horizonDay)
+    .sort((a, b) => a.date.localeCompare(b.date))
+    .map((m) => ({
+      description: m.description,
+      amount: amt(m.amount),
+      dueDate: m.date,
+      note: 'planned, not paid yet',
+    }));
 
   if (expenses.length === 0) {
     return JSON.stringify({
       ok: true,
       upcoming: [],
-      note: 'No expense history to project from. Say so briefly if the user asked.',
+      ...(plannedPayments.length ? { plannedPayments } : {}),
+      note: plannedPayments.length
+        ? 'There is no repeating charge history, but these payments are planned (NOT paid yet). Name them with their due dates. For "how much is left" call budget_status.'
+        : 'No expense history to project from. Say so briefly if the user asked.',
     });
   }
 
@@ -4162,6 +4291,13 @@ export function answerUpcomingDebits(
     horizonDays: horizon,
     upcoming: upcoming.map((u) => ({ ...u, amount: amt(u.amount) })),
     totalExpected: amt(total),
+    ...(plannedPayments.length
+      ? {
+          plannedPayments,
+          plannedNote:
+            'plannedPayments are payments the user planned (NOT paid yet, not in totalExpected). Name them with their due dates; for "how much is left" call budget_status.',
+        }
+      : {}),
     note:
       upcoming.length === 0
         ? 'No recurring charges detected in the horizon. Say so plainly.'
@@ -4674,7 +4810,7 @@ export function answerBudgetAlert(
 
   const thisMonth = `${yStr}-${mStr}`;
   const spentByCat = new Map<string, number>();
-  for (const r of input.snapshot.money) {
+  for (const r of paidRows(input.snapshot)) {
     if (r.kind !== 'expense') continue;
     if (!r.date.startsWith(thisMonth)) continue;
     const key = r.category ?? 'uncategorised';
@@ -4810,7 +4946,7 @@ export function answerCreateSavingsGoal(
   // net; a negative one is net spend. Entries dated after now are left out: a
   // salary typed in ahead of payday is not money the user has had yet.
   const sinceMs = nowMs - 60 * 24 * 60 * 60 * 1000;
-  const recent = input.snapshot.money.filter((r) => {
+  const recent = paidRows(input.snapshot).filter((r) => {
     const at = Date.parse(r.date);
     return at >= sinceMs && at <= nowMs;
   });
@@ -4936,7 +5072,7 @@ export function answerWeeklySummary(
   const weekEnd = isoDate(saturday);
 
   // Money in and out this week.
-  const weekMoney = input.snapshot.money.filter((r) => r.date >= weekStart && r.date <= weekEnd);
+  const weekMoney = paidRows(input.snapshot).filter((r) => r.date >= weekStart && r.date <= weekEnd);
   const income = weekMoney.filter((r) => r.kind === 'income').reduce((s, r) => s + r.amount, 0);
   const spent = weekMoney.filter((r) => r.kind === 'expense').reduce((s, r) => s + r.amount, 0);
 
@@ -5039,91 +5175,6 @@ export function answerWeeklySummary(
 }
 
 /**
- * The next occurrence of `targetDow` (0=Sun..6=Sat) in `zone`, at `hour`:`minute`
- * local, offset by `weekShift` whole weeks ahead. If that moment has already
- * passed today (same weekday, earlier in the day), the first occurrence rolls
- * forward one week; subsequent weeks stack on top.
- *
- * Returns `null` only when the time arithmetic produced an invalid Date.
- */
-function nextWeekdayAt(
-  nowMs: number,
-  zone: string,
-  targetDow: number,
-  hour: number,
-  minute: number,
-  weekShift: number,
-  minStartMs?: number,
-): Date | null {
-  // Work in zone-local calendar fields.
-  const fmt = new Intl.DateTimeFormat('en-US', {
-    timeZone: zone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    weekday: 'short',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  });
-  const parts = fmt.formatToParts(new Date(nowMs));
-  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? '';
-  const todayY = Number(get('year'));
-  const todayM = Number(get('month'));
-  const todayD = Number(get('day'));
-  const weekdayShort = get('weekday').toLowerCase();
-  const dowMap: Record<string, number> = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };
-  const todayDow = dowMap[weekdayShort] ?? 0;
-  const nowHour = Number(get('hour'));
-  const nowMin = Number(get('minute'));
-
-  let daysForward = (targetDow - todayDow + 7) % 7;
-  // Same weekday but the time has already passed → push to next week.
-  if (daysForward === 0 && (hour < nowHour || (hour === nowHour && minute <= nowMin))) {
-    daysForward = 7;
-  }
-  // `weekShift` is "N-th occurrence from the first valid one" — so it is
-  // added AFTER the minStart bump below, not before. Adding it here used to
-  // land both w=0 (bumped past minStart by 1 week) and w=1 (unbumped +
-  // 1 week natively) on the same date, which showed up as duplicate events
-  // in the output.
-  const target = new Date(todayY, todayM - 1, todayD + daysForward, hour, minute, 0, 0);
-  if (Number.isNaN(target.getTime())) return null;
-
-  const zoneHM = (ms: number) => {
-    const p = new Intl.DateTimeFormat('en-US', {
-      timeZone: zone,
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    }).formatToParts(new Date(ms));
-    const h = Number(p.find((x) => x.type === 'hour')?.value ?? '0');
-    const m = Number(p.find((x) => x.type === 'minute')?.value ?? '0');
-    return h * 60 + m;
-  };
-  const wanted = hour * 60 + minute;
-  const got = zoneHM(target.getTime());
-  const drift = wanted - got;
-  let settled = drift === 0 ? target : new Date(target.getTime() + drift * 60_000);
-
-  // Resolve the first valid occurrence (slide forward whole weeks past
-  // minStartMs if needed), THEN add weekShift weeks on top. Order matters:
-  // doing weekShift first and then bumping past minStart caused `w=0` and
-  // `w=1` to collide on the same date whenever the first week was already
-  // consumed by the minStart bump.
-  const weekMs = 7 * 24 * 60 * 60 * 1000;
-  if (minStartMs != null && settled.getTime() < minStartMs) {
-    const bumps = Math.ceil((minStartMs - settled.getTime()) / weekMs);
-    settled = new Date(settled.getTime() + bumps * weekMs);
-  }
-  if (weekShift > 0) {
-    settled = new Date(settled.getTime() + weekShift * weekMs);
-  }
-
-  return settled;
-}
-
-/**
  * "Three workouts this week" → three concrete, non-adjacent calendar slots,
  * and the calendar events to put them there.
  *
@@ -5164,85 +5215,126 @@ export async function answerPlanRecurringGoal(
   const nowMs = input.now.getTime();
 
   // ── SPECIFIC MODE ─────────────────────────────────────────────────────
-  // Named weekdays + clock time: create events on exactly those weekdays
-  // at exactly that time, for `weeksAhead` weeks. No free-window search.
-  // This is the shape the model kept failing to execute — "every Monday at
-  // 19:00" or "Mon/Wed/Fri at 20:00" — and the one the stakeholder's
-  // workout test needs to pass.
+  // Named weekdays (or a day of the month) + clock time: a REPEATING SERIES.
+  // Every occurrence is pushed as a create_event that carries the same
+  // `seriesId` and the `recurrence`, so the device saves them as one series
+  // and keeps it topped up — it does not stop after a couple of weeks, and
+  // it does not need the model to remember to renew it. Weekly series are
+  // made 12 weeks ahead, monthly ones 12 months.
   const weekdayNames = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
   const rawWeekdays = Array.isArray(args.weekdays)
     ? (args.weekdays as unknown[]).map((d) => String(d).toLowerCase()).filter((d) => weekdayNames.includes(d))
     : [];
+  const monthDay =
+    typeof args.monthDay === 'number' && Number.isInteger(args.monthDay) && args.monthDay >= 1 && args.monthDay <= 31
+      ? args.monthDay
+      : null;
   const timeOfDay = typeof args.timeOfDay === 'string' ? args.timeOfDay.trim() : '';
   const timeMatch = /^(\d{1,2}):(\d{2})$/.exec(timeOfDay);
   // Days named but no clock time: this used to fall through to goal mode,
   // which ignored the days and booked whatever hour it found free — Friday
   // and Sunday became Tuesday at 08:00. Named days are the user's choice;
   // the hour is a question, not a guess.
-  if (rawWeekdays.length > 0 && !timeMatch) {
+  if ((rawWeekdays.length > 0 || monthDay !== null) && !timeMatch) {
     return JSON.stringify({
       ok: false,
       needsTime: true,
       weekdays: rawWeekdays,
+      ...(monthDay !== null ? { monthDay } : {}),
       error: 'Nothing was created: the days were named but not the time.',
       instruction:
-        'Ask the user once, in one short sentence, at what time on those days. Then call plan_recurring_goal again with the same weekdays plus timeOfDay ("HH:MM"). Do not pick a time yourself and do not call create_event.',
+        `Ask the user once, in one short sentence, at what time ${monthDay !== null ? 'on that day of the month' : 'on those days'}. Then call plan_recurring_goal again with the same ${monthDay !== null ? 'monthDay' : 'weekdays'} plus timeOfDay ("HH:MM"). Do not pick a time yourself and do not call create_event.`,
     });
   }
-  if (rawWeekdays.length > 0 && timeMatch) {
+  if ((rawWeekdays.length > 0 || monthDay !== null) && timeMatch) {
     const hour = Math.min(23, Math.max(0, parseInt(timeMatch[1]!, 10)));
     const minute = Math.min(59, Math.max(0, parseInt(timeMatch[2]!, 10)));
-    const weeksAhead = Math.max(
-      1,
-      Math.min(8, typeof args.weeksAhead === 'number' ? Math.round(args.weeksAhead) : 2),
-    );
-
+    const clockText = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
     const weekdayToIndex: Record<string, number> = {
       sunday: 0, monday: 1, tuesday: 2, wednesday: 3, thursday: 4, friday: 5, saturday: 6,
     };
     const targets = Array.from(new Set(rawWeekdays.map((d) => weekdayToIndex[d]!))).sort();
-
+    const asDay = (v: unknown) => (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : undefined);
     // Honour an explicit start date so "every Monday starting Nov 2" never
     // seeds Oct 28 Wednesdays into the first week.
-    let minStartMs: number | undefined;
-    if (typeof args.startDate === 'string') {
-      const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(args.startDate);
-      if (m) {
-        const [, y, mo, d] = m;
-        const utcMidnight = Date.UTC(Number(y), Number(mo) - 1, Number(d));
-        if (!Number.isNaN(utcMidnight)) minStartMs = utcMidnight;
-      }
-    }
+    const startDay = asDay(args.startDate);
+    // The one way a series ends: the user said when ("until the end of
+    // January"). Without it the series goes on.
+    const untilDay = asDay(args.untilDate);
+    // `weeksAhead` is only how much is made right now; the device carries the
+    // series on from there.
+    const capWeeks =
+      monthDay === null && typeof args.weeksAhead === 'number' && args.weeksAhead >= 1
+        ? Math.round(args.weeksAhead)
+        : undefined;
+
+    const occurrences = planSeries({
+      zone,
+      nowMs,
+      hour,
+      minute,
+      ...(monthDay !== null ? { monthDay } : { weekdays: targets }),
+      startDay,
+      untilDay,
+      capWeeks,
+    });
+
+    const seriesId = randomUUID();
+    const recurrence: Record<string, unknown> =
+      monthDay !== null
+        ? { freq: 'monthly', byMonthDay: monthDay, time: clockText, durationMinutes: duration }
+        : { freq: 'weekly', byWeekday: targets, time: clockText, durationMinutes: duration };
+    if (untilDay) recurrence.until = untilDay;
 
     const createdSpecific: Array<{ title: string; startsAt: string; endsAt: string }> = [];
-    for (let w = 0; w < weeksAhead; w++) {
-      for (const dow of targets) {
-        const start = nextWeekdayAt(nowMs, zone, dow, hour, minute, w, minStartMs);
-        if (!start) continue;
-        const endsAt = new Date(start.getTime() + duration * 60_000).toISOString();
-        const startsAtIso = start.toISOString();
-        const createArgs: Record<string, unknown> = {
-          title,
-          startsAt: startsAtIso,
-          endsAt,
-        };
-        if (reminderMinutes !== null) createArgs.reminderMinutesBefore = reminderMinutes;
-        actions.push({ tool: 'create_event', arguments: createArgs });
-        createdSpecific.push({ title, startsAt: startsAtIso, endsAt });
-      }
+    for (const o of occurrences) {
+      const endsAt = new Date(o.startMs + duration * 60_000).toISOString();
+      const startsAtIso = new Date(o.startMs).toISOString();
+      const createArgs: Record<string, unknown> = {
+        title,
+        startsAt: startsAtIso,
+        endsAt,
+        seriesId,
+        recurrence,
+      };
+      if (reminderMinutes !== null) createArgs.reminderMinutesBefore = reminderMinutes;
+      actions.push({ tool: 'create_event', arguments: createArgs });
+      createdSpecific.push({ title, startsAt: startsAtIso, endsAt });
+    }
+
+    // What will repeat, in words she can say back.
+    const dayWords = targets.map((d) => weekdayNames[d]![0]!.toUpperCase() + weekdayNames[d]!.slice(1));
+    const list =
+      dayWords.length > 1 ? `${dayWords.slice(0, -1).join(', ')} and ${dayWords[dayWords.length - 1]}` : (dayWords[0] ?? '');
+    const ordinalOf = (n: number) =>
+      `${n}${n % 100 >= 11 && n % 100 <= 13 ? 'th' : ({ 1: 'st', 2: 'nd', 3: 'rd' } as Record<number, string>)[n % 10] ?? 'th'}`;
+    const repeats =
+      (monthDay !== null ? `every ${ordinalOf(monthDay)} of the month at ${clockText}` : `every ${list} at ${clockText}`) +
+      (untilDay ? `, until ${untilDay}` : ', ongoing');
+
+    if (occurrences.length === 0) {
+      return JSON.stringify({
+        ok: false,
+        error: 'Nothing was created: no occurrence falls between now and the end date.',
+        repeats,
+      });
     }
 
     return JSON.stringify({
       ok: true,
       mode: 'specific',
       goalTitle: title,
+      series: true,
+      repeats,
       createdCount: createdSpecific.length,
-      weeksAhead,
-      weekdays: rawWeekdays,
-      timeOfDay,
+      firstOccurrence: createdSpecific[0]!.startsAt,
+      lastOccurrence: createdSpecific[createdSpecific.length - 1]!.startsAt,
+      weekdays: monthDay !== null ? [] : rawWeekdays,
+      ...(monthDay !== null ? { monthDay } : {}),
+      timeOfDay: clockText,
+      ongoing: !untilDay,
       reminderMinutesBefore: reminderMinutes,
-      created: createdSpecific,
-      instruction: `All ${createdSpecific.length} events were ALREADY CREATED (do NOT call create_event again). Confirm aloud in one short sentence what landed — the weekdays, the time, the reminder if set — nothing else.`,
+      instruction: `A repeating series is PREPARED: ${repeats}. ${createdSpecific.length} dates are made now${untilDay ? '' : ' and more are added automatically as time passes'}. It is NOT saved yet — it waits on the user's screen as one row for their approval (do NOT call create_event). Say in one short sentence what will repeat — "${repeats}" — and ask them to approve it.`,
     });
   }
 
@@ -5535,7 +5627,7 @@ export function answerEndOfDay(
   );
 
   // Money that moved today.
-  const todayMoney = input.snapshot.money.filter((m) => m.date === todayStr);
+  const todayMoney = paidRows(input.snapshot).filter((m) => m.date === todayStr);
   const spent = todayMoney
     .filter((m) => m.kind === 'expense')
     .reduce((s, m) => s + m.amount, 0);
@@ -6042,6 +6134,12 @@ export function collectAction(
   }
 
   const args = validated.data as Record<string, unknown>;
+
+  // Marking paid something that is already paid would put the money in twice.
+  if (name === 'mark_paid') {
+    const already = reviewMarkPaid(snapshot, String(args.id));
+    if (already) return { action: null, result: already };
+  }
 
   if (alreadyOnAgenda(name, args, snapshot, timezone)) {
     logger.warn(

@@ -143,7 +143,11 @@ export function financeStats(
   const cats = new Map<ExpenseCategory | 'none', number>();
   const incs = new Map<string, number>();
 
-  for (const e of entries) {
+  // Planned payments are not paid yet: no money has moved, so they are not
+  // income, spending or part of any average.
+  const paid = entries.filter((e) => e.status !== 'planned');
+
+  for (const e of paid) {
     if (!inWindow(e.date, w)) continue;
     count += 1;
     if (e.kind === 'income') {
@@ -156,7 +160,7 @@ export function financeStats(
   }
 
   const days = Math.max(1, daysIn(w));
-  const series = buildSeries(w, entries, (e) => (e.kind === 'expense' ? e.amount : 0), localeTag);
+  const series = buildSeries(w, paid, (e) => (e.kind === 'expense' ? e.amount : 0), localeTag);
 
   return {
     income,

@@ -23,12 +23,14 @@ import { useNavigation, useRoute, type RouteProp } from '@react-navigation/nativ
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import * as Haptics from 'expo-haptics';
 import { LinearGradient } from 'expo-linear-gradient';
-import { X, Check, CalendarDays, ListTodo, Trash2 } from 'lucide-react-native';
+import { X, Check, CalendarDays, ListTodo, Trash2, Repeat } from 'lucide-react-native';
 
 import { Screen, Button, Field, LitDisc } from '../components/ui';
 import { DateTimeField } from '../components/DateTimeField';
 import { api, uuid } from '../lib/api';
 import { storage } from '../lib/storage';
+import { describeRecurrence, type SeriesScope } from '../lib/series';
+import { askSeriesScope } from '../lib/seriesUi';
 import {
   withPriority,
   parsePriority,
@@ -51,7 +53,7 @@ import {
   type Priority,
   themed,
 } from '../theme';
-import { t, alignStart, isRTL, ltr } from '../lib/i18n';
+import { t, alignStart, isRTL, ltr, locale } from '../lib/i18n';
 
 // The form behind the + and behind a tapped row: one screen for a task or an
 // event, new or being edited. On the dark like Home — glass discs for the
@@ -163,6 +165,8 @@ export default function EntryFormScreen() {
   const [address, setAddress] = useState('');
   /** Events only. Minutes ahead of the start to ring; null is no reminder. */
   const [reminder, setReminder] = useState<number | null>(DEFAULT_REMINDER);
+  /** Events only. Set when this event is one of a repeating series: how it repeats, in words. */
+  const [repeatRule, setRepeatRule] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   // The save disc breathes once there is something to save — a title is the
@@ -297,6 +301,9 @@ export default function EntryFormScreen() {
           setEndTime(toTimeStr(new Date(row.endsAt)));
           setAddress(row.location ?? '');
           setReminder(row.reminderMinutesBefore ?? null);
+          setRepeatRule(
+            row.seriesId && row.recurrence ? describeRecurrence(row.recurrence, t, locale()) : null,
+          );
         }
       } catch {
         /* a row that vanished leaves an empty form rather than an error */
@@ -386,18 +393,32 @@ export default function EntryFormScreen() {
         }
         const place = address.trim();
         if (isEditing) {
+          // One of a repeating series: which of its events does this reach?
+          let scope: SeriesScope = 'one';
+          if (repeatRule) {
+            const choice = await askSeriesScope('edit');
+            if (choice === 'cancel') {
+              setSaving(false);
+              return;
+            }
+            scope = choice;
+          }
           // The place goes as typed: `updateEvent` forgets the saved
           // coordinates when it differs and looks the new ones up, and clearing
           // the field saves no place. It also reschedules the reminder.
-          await api.updateEvent(id, {
-            title: title.trim(),
-            note: notes,
-            location: place || null,
-            startsAt,
-            endsAt,
-            reminderMinutesBefore: reminder,
-            updatedAt,
-          });
+          await api.updateEventScoped(
+            id,
+            {
+              title: title.trim(),
+              note: notes,
+              location: place || null,
+              startsAt,
+              endsAt,
+              reminderMinutesBefore: reminder,
+              updatedAt,
+            },
+            scope,
+          );
         } else {
           await api.createEvent({
             id,
@@ -426,6 +447,20 @@ export default function EntryFormScreen() {
 
   const remove = () => {
     if (!editingId) return;
+    // One of a repeating series: the question is which of them, and that
+    // question is also the confirmation.
+    if (!isTask && repeatRule) {
+      void askSeriesScope('delete').then(async (scope) => {
+        if (scope === 'cancel') return;
+        try {
+          await api.deleteEventScoped(editingId, scope);
+          navigation.goBack();
+        } catch (e) {
+          Alert.alert(t('common.error'), (e as Error).message);
+        }
+      });
+      return;
+    }
     Alert.alert(t('common.deleteTitle'), t('common.deleteBody', { title: title || '—' }), [
       { text: t('common.cancel'), style: 'cancel' },
       {
@@ -730,6 +765,12 @@ export default function EntryFormScreen() {
                 {t('form.badDueTimeBody')}
               </Text>
             ) : null}
+            {!isTask && repeatRule ? (
+              <View style={[styles.repeatRow, row]}>
+                <Repeat color={colors.textMuted} size={15} strokeWidth={2} />
+                <Text style={[styles.repeatText, align]}>{t('series.repeats', { rule: repeatRule })}</Text>
+              </View>
+            ) : null}
           </View>
         </Entrance>
 
@@ -938,6 +979,9 @@ const styles = themed(() =>
       marginBottom: spacing.sm,
     },
     multiline: { minHeight: 104, textAlignVertical: 'top' },
+    /** "Repeats every Tue/Thu 19:00", under an event's day and time. */
+    repeatRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: spacing.sm },
+    repeatText: { ...font(500), fontSize: 13, color: colors.textMuted, flexShrink: 1 },
 
     rowGap: { flexDirection: 'row', gap: 10, marginBottom: spacing.md },
     fieldGap: { marginBottom: spacing.md },

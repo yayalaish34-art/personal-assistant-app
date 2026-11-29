@@ -23,6 +23,7 @@ import {
   Smile,
   ChartPie,
   Navigation,
+  Repeat,
 } from 'lucide-react-native';
 
 import { Screen, GreetingHeader } from '../components/ui';
@@ -36,6 +37,7 @@ import {
 } from '../components/motion';
 import { api } from '../lib/api';
 import { navigationUrls } from '../lib/places';
+import { askSeriesScope } from '../lib/seriesUi';
 import { layoutDay, visualMinutes } from '../lib/dayLayout';
 import { storage } from '../lib/storage';
 import {
@@ -272,6 +274,7 @@ function EntryRow({
           </Text>
         ) : null}
       </View>
+      {item.repeats ? <Repeat color={colors.textMuted} size={15} strokeWidth={2} /> : null}
       {item.kind === 'event' && !done && item.location?.trim() ? (
         <Pressable
           onPress={() => openNavigation(item)}
@@ -396,6 +399,19 @@ export default function CalendarScreen() {
     navigation.navigate('EntryForm', { kind: item.kind, id: item.id });
 
   const confirmDelete = (item: AgendaItem) => {
+    // A repeating event: which of them is the question, and the confirmation.
+    if (item.kind === 'event' && item.repeats) {
+      void askSeriesScope('delete').then(async (scope) => {
+        if (scope === 'cancel') return;
+        try {
+          await api.deleteEventScoped(item.id, scope);
+          load();
+        } catch (err) {
+          Alert.alert(t('common.error'), (err as Error).message);
+        }
+      });
+      return;
+    }
     Alert.alert(t('common.deleteTitle'), t('common.deleteBody', { title: item.title }), [
       { text: t('common.cancel'), style: 'cancel' },
       {
@@ -684,9 +700,14 @@ export default function CalendarScreen() {
                         >
                           {item.title}
                         </Text>
-                        <Text style={styles.entryTime} numberOfLines={1}>
-                          {ltr(to12h(item.time))}
-                        </Text>
+                        <View style={styles.entryTimeRow}>
+                          <Text style={styles.entryTime} numberOfLines={1}>
+                            {ltr(to12h(item.time))}
+                          </Text>
+                          {item.repeats ? (
+                            <Repeat color={done ? colors.textMuted : aura.ink} size={12} strokeWidth={2.2} />
+                          ) : null}
+                        </View>
                       </View>
                       {item.kind === 'event' && !done && item.location?.trim() ? (
                         <Pressable
@@ -904,6 +925,7 @@ const styles = themed(() =>
     entryBody: { flex: 1, minWidth: 0 },
     entryTitle: { fontSize: 15, ...font(600), color: colors.text },
     entryTime: { fontSize: 13, ...font(500), color: colors.textMuted, marginTop: 1 },
+    entryTimeRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
 
     /** Which kind of thing, or which hue: a lit bar at the start of a row or block. */
     edge: { position: 'absolute', top: 3, bottom: 3, width: 4, borderRadius: 2 },

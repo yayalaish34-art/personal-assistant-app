@@ -53,12 +53,20 @@ export type MonthTotals = {
   byCategory: { category: ExpenseCategory | 'none'; amount: number }[];
 };
 
+/**
+ * A payment that is due but not paid yet. A row with no status is paid, which
+ * is what everything saved before the field existed is.
+ */
+export const isPlanned = (e: Pick<MoneyEntry, 'status'>): boolean => e.status === 'planned';
+
 export function totalsFor(entries: MoneyEntry[], month: string): MonthTotals {
   let income = 0;
   let expenses = 0;
   const cats = new Map<ExpenseCategory | 'none', number>();
   for (const e of entries) {
     if (!e.date.startsWith(month)) continue;
+    // Not paid yet, so not spent: planned rows have their own sum below.
+    if (isPlanned(e)) continue;
     if (e.kind === 'income') {
       income += e.amount;
     } else {
@@ -92,6 +100,134 @@ export function debtTotals(debts: Debt[]): { owe: number; owed: number } {
 // ── What the month is saying ─────────────────────────────────────────────────
 
 export type Budgets = Partial<Record<ExpenseCategory, number>>;
+
+/** The overall budget per month, keyed by YYYY-MM. */
+export type MonthBudgets = Record<string, number>;
+
+// ── The month's budget: paid, planned, what is left ──────────────────────────
+
+/** One unpaid payment, as the finance screen lists it. */
+export type PlannedPayment = {
+  id: string;
+  description: string;
+  amount: number;
+  /** YYYY-MM-DD it is due. */
+  date: string;
+  kind: 'income' | 'expense';
+  /** Due before today and still unpaid. */
+  overdue: boolean;
+};
+
+export type MonthBudgetStatus = {
+  month: string;
+  /** Null when no budget was set for the month. */
+  budget: number | null;
+  /** Expenses already paid in the month. */
+  spent: number;
+  /** Expenses due in the month and not yet paid. */
+  planned: number;
+  /** budget − spent − planned; null without a budget. */
+  remaining: number | null;
+  /** The month's unpaid expenses, soonest first. */
+  plannedItems: PlannedPayment[];
+  /** Unpaid expenses due after the month, soonest first. */
+  later: PlannedPayment[];
+};
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
+/**
+ * The month's overall budget against what has been paid and what is still due.
+ *
+ * remaining = budget − spent − planned: money that is promised to someone is not
+ * money left to spend, even though it has not moved yet. Planned entries are
+ * never part of `spent`. `now` only decides which unpaid items are overdue.
+ */
+export function monthBudgetStatus(
+  entries: MoneyEntry[],
+  budget: number | null | undefined,
+  month: string,
+  now: Date = new Date(),
+): MonthBudgetStatus {
+  const todayStr = `${monthKey(now)}-${pad(now.getDate())}`;
+  let spent = 0;
+  let planned = 0;
+  const plannedItems: PlannedPayment[] = [];
+  const later: PlannedPayment[] = [];
+
+  for (const e of entries) {
+    if (e.kind !== 'expense') continue;
+    if (!isPlanned(e)) {
+      if (e.date.startsWith(month)) spent += e.amount;
+      continue;
+    }
+    const item: PlannedPayment = {
+      id: e.id,
+      description: e.description,
+      amount: e.amount,
+      date: e.date,
+      kind: e.kind,
+      overdue: e.date < todayStr,
+    };
+    if (e.date.startsWith(month)) {
+      planned += e.amount;
+      plannedItems.push(item);
+    } else if (e.date.slice(0, 7) > month) {
+      later.push(item);
+    }
+  }
+
+  const byDue = (a: PlannedPayment, b: PlannedPayment) =>
+    a.date.localeCompare(b.date) || a.description.localeCompare(b.description);
+  const limit = typeof budget === 'number' && budget > 0 ? budget : null;
+  return {
+    month,
+    budget: limit,
+    spent: round2(spent),
+    planned: round2(planned),
+    remaining: limit === null ? null : round2(limit - spent - planned),
+    plannedItems: plannedItems.sort(byDue),
+    later: later.sort(byDue),
+  };
+}
+
+/**
+ * The money rows the assistant is shown: this month's and last month's, and —
+ * whatever their date — every payment still planned. A planned payment is dated
+ * ahead (next month's rent), so a plain "since last month" cut-off is the very
+ * thing that used to drop it, and it then went missing from "what is left".
+ * Planned rows go first so the cap never trims them, and carry
+ * `status: 'planned'` so the assistant can tell them from money that moved.
+ */
+export function moneyForAssistant(entries: MoneyEntry[], sinceMonth: string, cap = 400) {
+  const planned = entries.filter(isPlanned).slice(0, 100);
+  const paid = entries.filter((e) => !isPlanned(e) && e.date.slice(0, 7) >= sinceMonth);
+  return [...planned, ...paid].slice(0, cap).map((e) => ({
+    id: e.id,
+    kind: e.kind,
+    description: e.description,
+    amount: e.amount,
+    date: e.date,
+    category: e.category,
+    ...(isPlanned(e) ? { status: 'planned' as const } : {}),
+  }));
+}
+
+/** Every unpaid entry, soonest due first — the Planned payments list. */
+export function plannedPayments(entries: MoneyEntry[], now: Date = new Date()): PlannedPayment[] {
+  const todayStr = `${monthKey(now)}-${pad(now.getDate())}`;
+  return entries
+    .filter(isPlanned)
+    .map((e) => ({
+      id: e.id,
+      description: e.description,
+      amount: e.amount,
+      date: e.date,
+      kind: e.kind,
+      overdue: e.date < todayStr,
+    }))
+    .sort((a, b) => a.date.localeCompare(b.date) || a.description.localeCompare(b.description));
+}
 
 /**
  * One observation, as a key and its values — the screen translates it. Tone
@@ -172,7 +308,9 @@ export function insightsFor(
     const cut = `${prevMonth}-${pad(Math.min(dayOfMonth, daysInMonth(prevMonth)))}`;
     const prevSoFar = isCurrent
       ? entries
-          .filter((e) => e.kind === 'expense' && e.date.startsWith(prevMonth) && e.date <= cut)
+          .filter(
+            (e) => e.kind === 'expense' && !isPlanned(e) && e.date.startsWith(prevMonth) && e.date <= cut,
+          )
           .reduce((s, e) => s + e.amount, 0)
       : prev.expenses;
     if (prevSoFar > 0) {
@@ -237,7 +375,7 @@ export function recurringDay(template: MoneyEntry, month: string): string {
 
 /** The originals that repeat — a copy is never itself a source. */
 export function templatesOf(entries: MoneyEntry[]): MoneyEntry[] {
-  return entries.filter((e) => e.recurring && !e.recurringFrom);
+  return entries.filter((e) => e.recurring && !e.recurringFrom && !isPlanned(e));
 }
 
 /**
@@ -298,8 +436,9 @@ export function monthCsv(
   month: string,
   label: (e: MoneyEntry) => string,
 ): string {
+  // Paid rows only: a planned payment has not moved any money yet.
   const rows = entries
-    .filter((e) => e.date.startsWith(month))
+    .filter((e) => e.date.startsWith(month) && !isPlanned(e))
     .sort((a, b) => a.date.localeCompare(b.date));
   const lines = [['date', 'type', 'description', 'category', 'amount'].join(',')];
   for (const e of rows) {

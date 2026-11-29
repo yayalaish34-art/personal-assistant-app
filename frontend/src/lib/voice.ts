@@ -13,8 +13,9 @@ import {
 import { getVoiceLanguage } from './i18n';
 import { getLocation } from './location';
 import { storage } from './storage';
-import { monthKey, shiftMonth } from './finance';
+import { monthKey, moneyForAssistant, shiftMonth } from './finance';
 import { sameItem } from './shopping';
+import { readRecurrence, wholeSeriesScope } from './series';
 
 // The voice assistant's side of the wire.
 //
@@ -627,7 +628,7 @@ export async function buildSnapshotWithProfile() {
  * shopping list, this month's and last month's money, the debts and budgets.
  */
 export async function buildSnapshot() {
-  const [{ tasks }, { events }, { items }, { entries }, { debts }, budgets, profile] =
+  const [{ tasks }, { events }, { items }, { entries }, { debts }, budgets, monthBudgets, profile] =
     await Promise.all([
       api.listTasks(),
       api.listEvents(),
@@ -635,6 +636,7 @@ export async function buildSnapshot() {
       api.listMoney(),
       api.listDebts(),
       api.getBudgets(),
+      api.getMonthBudgets(),
       storage.getProfile(),
     ]);
   // Two months is enough for "how much this month" and "compared to last".
@@ -704,6 +706,8 @@ export async function buildSnapshot() {
           : {}),
         startsAt: e.startsAt,
         endsAt: e.endsAt,
+        // So she knows a change may be for the whole series (`wholeSeries`).
+        ...(e.seriesId ? { repeats: true } : {}),
       })),
     shopping: items.slice(0, 200).map((i) => ({
       id: i.id,
@@ -711,17 +715,9 @@ export async function buildSnapshot() {
       quantity: i.quantity,
       isBought: i.isBought,
     })),
-    money: entries
-      .filter((e) => e.date.slice(0, 7) >= since)
-      .slice(0, 400)
-      .map((e) => ({
-        id: e.id,
-        kind: e.kind,
-        description: e.description,
-        amount: e.amount,
-        date: e.date,
-        category: e.category,
-      })),
+    // This month and last, plus every payment still planned (see the helper).
+    money: moneyForAssistant(entries, since),
+    monthBudgets,
     debts: debts.slice(0, 100).map((d) => ({
       id: d.id,
       direction: d.direction,
@@ -945,6 +941,8 @@ function isoOrUndefined(v: unknown): string | undefined {
  */
 export async function applyActions(actions: VoiceAction[]): Promise<AppliedChange[]> {
   const applied: AppliedChange[] = [];
+  /** Series whose occurrences were already saved together, by their first create. */
+  const seriesDone = new Set<string>();
 
   for (const action of actions) {
     const args = action.arguments ?? {};
@@ -1088,6 +1086,8 @@ export async function applyActions(actions: VoiceAction[]): Promise<AppliedChang
           const amount = Number(args.amount);
           if (!description || !Number.isFinite(amount) || amount <= 0) break;
           const id = uuid();
+          // A payment still to come: due on `date`, not paid, not spent.
+          const planned = args.status === 'planned';
           await api.createMoneyEntry({
             id,
             kind,
@@ -1098,18 +1098,58 @@ export async function applyActions(actions: VoiceAction[]): Promise<AppliedChang
             date: asString(args.date) ?? localToday(),
             category:
               (asString(args.category) as IncomeCategory | ExpenseCategory | undefined) ?? null,
+            ...(planned ? { status: 'planned' as const } : {}),
             updatedAt: new Date().toISOString(),
           });
           applied.push({
             title: description,
             destructive: false,
             undo: () => api.deleteMoneyEntry(id),
-            added: {
-              section: 'money',
-              title: description,
-              amount,
-              direction: kind === 'income' ? 'in' : 'out',
-            },
+            // A planned payment has moved no money, so it is not listed with
+            // what went in or out.
+            ...(planned
+              ? {}
+              : {
+                  added: {
+                    section: 'money' as const,
+                    title: description,
+                    amount,
+                    direction: kind === 'income' ? ('in' as const) : ('out' as const),
+                  },
+                }),
+          });
+          break;
+        }
+
+        case 'set_monthly_budget': {
+          const month = asString(args.month);
+          const amount = Number(args.amount);
+          if (!month || !/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) break;
+          if (!Number.isFinite(amount) || amount < 0) break;
+          const before = (await api.getMonthBudgets())[month] ?? 0;
+          await api.setMonthBudget(month, amount);
+          applied.push({
+            title: month,
+            destructive: false,
+            undo: () => api.setMonthBudget(month, before).then(() => undefined),
+          });
+          break;
+        }
+
+        case 'mark_paid': {
+          const id = asString(args.id);
+          if (!id) break;
+          const { entries } = await api.listMoney();
+          const before = entries.find((e) => e.id === id);
+          // Only a payment still waiting: paying a paid one would change nothing.
+          if (!before || before.status !== 'planned') break;
+          const paidOn = asString(args.date) ?? localToday();
+          await api.updateMoneyEntry(id, { status: 'paid', date: paidOn });
+          applied.push({
+            title: before.description,
+            destructive: false,
+            undo: () =>
+              api.updateMoneyEntry(id, { status: 'planned', date: before.date }).then(() => undefined),
           });
           break;
         }
@@ -1205,6 +1245,47 @@ export async function applyActions(actions: VoiceAction[]): Promise<AppliedChang
           const title = asString(args.title);
           const startsAt = isoOrUndefined(args.startsAt);
           if (!title || !startsAt) break;
+
+          // A repeating event arrives as one create per occurrence, all with
+          // the same seriesId. They are saved together, once, as a series.
+          const seriesId = asString(args.seriesId);
+          const recurrence = readRecurrence(args.recurrence);
+          if (seriesId && recurrence) {
+            if (seriesDone.has(seriesId)) break;
+            seriesDone.add(seriesId);
+            const group = actions.filter(
+              (a) => a.tool === 'create_event' && a.arguments?.seriesId === seriesId && isoOrUndefined(a.arguments?.startsAt),
+            );
+            const occurrences = group
+              .map((a) => ({
+                id: uuid(),
+                startsAt: isoOrUndefined(a.arguments.startsAt)!,
+                endsAt: isoOrUndefined(a.arguments.endsAt),
+              }))
+              .sort((a, b) => a.startsAt.localeCompare(b.startsAt));
+            const lead =
+              typeof args.reminderMinutesBefore === 'number' && args.reminderMinutesBefore >= 0
+                ? Math.round(args.reminderMinutesBefore)
+                : undefined;
+            await api.createEventSeries({
+              seriesId,
+              title,
+              note: asString(args.note) ?? null,
+              location: asString(args.location)?.trim() || null,
+              reminderMinutesBefore: lead ?? 15,
+              recurrence,
+              occurrences,
+              updatedAt: new Date().toISOString(),
+            });
+            applied.push({
+              title,
+              destructive: false,
+              undo: () => api.dropSeries(seriesId),
+              added: { section: 'events', title, at: occurrences[0]?.startsAt ?? startsAt },
+            });
+            break;
+          }
+
           const id = uuid();
           await api.createEvent({
             id,
@@ -1253,6 +1334,18 @@ export async function applyActions(actions: VoiceAction[]): Promise<AppliedChang
             patch.endsAt = endsAt;
           }
           if (!changesAnything(before as unknown as Record<string, unknown>, patch)) break;
+          // One occurrence, unless she said the change is for the whole series:
+          // then this one and every later one move or change together.
+          const scope = before.seriesId ? wholeSeriesScope(args.wholeSeries) : 'one';
+          if (scope !== 'one') {
+            const { before: wasRows } = await api.updateEventScoped(id, patch, scope);
+            applied.push({
+              title: before.title,
+              destructive: false,
+              undo: () => api.restoreEvents(wasRows),
+            });
+            break;
+          }
           await api.updateEvent(id, patch);
           applied.push({
             title: before.title,
@@ -1275,21 +1368,24 @@ export async function applyActions(actions: VoiceAction[]): Promise<AppliedChang
           if (!id) break;
           const before = await findEvent(id);
           if (!before) break;
+          // One occurrence, unless she said the whole series: then this one
+          // and every later one go, and the series ends before this date.
+          const scope = before.seriesId ? wholeSeriesScope(args.wholeSeries) : 'one';
+          if (scope !== 'one') {
+            const { removed, series } = await api.deleteEventScoped(id, scope);
+            applied.push({
+              title: before.title,
+              destructive: true,
+              undo: () => api.restoreEvents(removed, series),
+            });
+            break;
+          }
           await api.deleteEvent(id);
           applied.push({
             title: before.title,
             destructive: true,
-            undo: async () => {
-              await api.createEvent({
-                id: before.id,
-                title: before.title,
-                ...(before.note ? { note: before.note } : {}),
-                startsAt: before.startsAt,
-                endsAt: before.endsAt,
-                reminderMinutesBefore: before.reminderMinutesBefore,
-                updatedAt: new Date().toISOString(),
-              });
-            },
+            // The row as it was, place and series included.
+            undo: () => api.restoreEvents([before]),
           });
           break;
         }

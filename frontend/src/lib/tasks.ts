@@ -96,6 +96,8 @@ export type AgendaItem = {
   locationLat?: number | null;
   locationLng?: number | null;
   locationPlaceId?: string | null;
+  /** Events only: this is one occurrence of a repeating event. */
+  repeats?: boolean;
 };
 
 /** Wire event → local-time agenda item. */
@@ -114,6 +116,7 @@ export function eventToItem(e: Event): AgendaItem {
     locationLat: e.locationLat ?? null,
     locationLng: e.locationLng ?? null,
     locationPlaceId: e.locationPlaceId ?? null,
+    ...(e.seriesId ? { repeats: true } : {}),
   };
 }
 

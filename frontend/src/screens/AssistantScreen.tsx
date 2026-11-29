@@ -360,6 +360,7 @@ export default function AssistantScreen() {
   const {
     state, lines, level, error, undoable,
     toggle, send, chooseTime, chooseCard, checkItem, settleDebt, undoLast, startOver, restart, end,
+    setTyping,
   } =
     useVoiceSession({ userName: name || undefined });
   const [draft, setDraft] = useState('');
@@ -373,6 +374,13 @@ export default function AssistantScreen() {
    */
   const [focused, setFocused] = useState(false);
   const typing = Platform.OS === 'ios' ? keyboardLift > 0 : focused;
+  // The mic stops sending while the text box is in use or holds a draft. A
+  // phone held to type hears the room, and that was taken for the user
+  // talking — a second request arriving while the first was being typed.
+  const composing = focused || draft.trim().length > 0;
+  useEffect(() => {
+    setTyping(composing);
+  }, [composing, setTyping]);
 
   const submitDraft = () => {
     const text = draft.trim();
@@ -781,7 +789,9 @@ export default function AssistantScreen() {
                       <View style={styles.budgetHeader}>
                         <Text style={[styles.budgetCat, start]} numberOfLines={1}>{cat.name}</Text>
                         <Text style={[styles.budgetAmounts, over && styles.budgetOver]}>
-                          {Math.round(cat.spent)} / {Math.round(cat.limit)}
+                          {/* In words and in the user's currency, as Finance says it,
+                              rather than two bare numbers and a slash. */}
+                          {t('fin.budgetOf', { spent: money(cat.spent), limit: money(cat.limit) })}
                         </Text>
                       </View>
                       <View style={styles.budgetTrack}>

@@ -7,6 +7,7 @@ import {
 } from 'react-native-audio-api';
 
 import { DeleteGuard } from './deleteGuard';
+import { isLikelyNoise, mayRunOnNoise } from './noiseFilter';
 import type { LiveTicket } from './voice';
 
 // One live conversation with Gemini, over one WebSocket.
@@ -44,6 +45,12 @@ export interface LiveCallbacks {
   onPhase(phase: LivePhase): void;
   /** Runs one tool she called; the string is what she is told back. */
   onToolCall(name: string, args: Record<string, unknown>): Promise<string>;
+  /**
+   * Deletions were held back for the user's yes. `titles` is the full list
+   * waiting, for the screen to show in the app's own words — what is on
+   * screen must not depend on her reading the list out right.
+   */
+  onDeleteHeld(titles: string[]): void;
   /**
    * The conversation is over and a reconnect would not bring it back: it was
    * closed on purpose, the quota is gone, or the server refused the setup.
@@ -196,16 +203,26 @@ export class LiveSession {
   private guard = new DeleteGuard();
   /** What the user last said or typed, for the guard to read a yes in. */
   private lastWords = '';
+  /** `lastWords` was heard rather than typed — only heard words can be noise. */
+  private lastWordsSpoken = false;
   private cancelled = new Set<string>();
+  /**
+   * The user is typing: the mic is still recording, but nothing goes up. A
+   * phone held while typing hears the room, and Google took that for the
+   * user talking. The recorder keeps running so that stopping is instant.
+   */
+  private muted = false;
 
   private constructor(
     private readonly tickets: TicketSource,
     private readonly cb: LiveCallbacks,
+    /** The conversation's language code ("he"), for telling noise from words. */
+    private readonly language: string,
   ) {}
 
   /** Opens the conversation: audio first, then the socket. Rejects if either fails. */
-  static async start(tickets: TicketSource, cb: LiveCallbacks): Promise<LiveSession> {
-    const session = new LiveSession(tickets, cb);
+  static async start(tickets: TicketSource, cb: LiveCallbacks, language: string): Promise<LiveSession> {
+    const session = new LiveSession(tickets, cb, language);
     try {
       const ticket = await tickets();
       await session.startAudio(ticket);
@@ -250,8 +267,8 @@ export class LiveSession {
       { sampleRate: ticket.inputRate, bufferLength: (ticket.inputRate * CHUNK_MS) / 1000, channelCount: 1 },
       ({ buffer, numFrames }) => {
         const samples = buffer.getChannelData(0).subarray(0, numFrames);
-        this.inputLevel = toLevel(rms(samples));
-        if (!this.ready || this.ws?.readyState !== WebSocket.OPEN) return;
+        this.inputLevel = this.muted ? 0 : toLevel(rms(samples));
+        if (this.muted || !this.ready || this.ws?.readyState !== WebSocket.OPEN) return;
         this.send({
           realtimeInput: {
             audio: { data: toBase64(toPcm16(samples)), mimeType: `audio/pcm;rate=${buffer.sampleRate}` },
@@ -517,6 +534,7 @@ export class LiveSession {
       this.utterance += 1;
       this.userText = '';
       this.lastWords = '';
+      this.lastWordsSpoken = true;
       this.guard.userTurn();
       this.cutOff();
     } else if (activity === 'ACTIVITY_END' && this.phase !== 'speaking') {
@@ -536,6 +554,7 @@ export class LiveSession {
     if (heard) {
       this.userText += heard;
       this.lastWords = this.userText;
+      this.lastWordsSpoken = true;
       this.cb.onUserText(this.utterance, this.userText.trim());
     }
 
@@ -587,18 +606,30 @@ export class LiveSession {
   private async runTools(calls: { id: string; name: string; args?: Record<string, unknown> }[]): Promise<void> {
     if (this.phase !== 'speaking') this.setPhase('thinking');
     const responses: { id: string; name: string; response: { result: string } }[] = [];
-    const screened = this.guard.screen(calls, this.lastWords);
-    if (!screened.allowed) {
-      for (const call of calls) {
-        if (!this.cancelled.has(call.id)) {
-          responses.push({ id: call.id, name: call.name, response: { result: screened.refusal(call) } });
-        }
-      }
-      this.send({ toolResponse: { functionResponses: responses } });
-      return;
-    }
+
+    // A phantom turn — background sound Google transcribed as a few words in
+    // another language — may not change anything. Reading and showing still
+    // run: they cost nothing, and she needs something to answer with. An
+    // empty transcript is not judged: the words can arrive after her call.
+    const noise = this.lastWordsSpoken && this.lastWords.trim() !== '' && isLikelyNoise(this.lastWords, this.language);
+    const unclear = JSON.stringify({
+      ok: false,
+      error: 'Not done: the audio was unclear and may not have been the user. Ask the user to repeat what they want.',
+    });
+
+    const screened = noise ? ({ allowed: true } as const) : this.guard.screen(calls, this.lastWords);
+    if (!screened.allowed) this.cb.onDeleteHeld(screened.titles);
+
     for (const call of calls) {
       if (this.cancelled.has(call.id)) continue;
+      if (noise && !mayRunOnNoise(call.name)) {
+        responses.push({ id: call.id, name: call.name, response: { result: unclear } });
+        continue;
+      }
+      if (!screened.allowed && screened.refuses(call)) {
+        responses.push({ id: call.id, name: call.name, response: { result: screened.refusal(call) } });
+        continue;
+      }
       let result: string;
       this.toolsRunning += 1;
       try {
@@ -621,6 +652,7 @@ export class LiveSession {
     this.hush();
     this.guard.userTurn();
     this.lastWords = text;
+    this.lastWordsSpoken = false;
     this.send({ realtimeInput: { text } });
     this.setPhase('thinking');
   }
@@ -635,6 +667,17 @@ export class LiveSession {
   /** Silences the rest of her current reply. */
   hush(): void {
     this.cutOff();
+  }
+
+  /**
+   * Stops sending the mic while the user types, and starts again after.
+   * Muting mid-sentence tells Google the audio has paused, so its detector
+   * closes the turn rather than waiting on a stream that went quiet.
+   */
+  setMuted(muted: boolean): void {
+    if (this.muted === muted) return;
+    this.muted = muted;
+    if (muted && this.ready) this.send({ realtimeInput: { audioStreamEnd: true } });
   }
 
   async close(): Promise<void> {
@@ -670,7 +713,9 @@ export class LiveSession {
  * by, the same as for a refused request to our own server.
  */
 function closeError(code: number, reason: string): Error | null {
-  if (/quota|exhausted|billing|rate limit/i.test(reason)) return new Error(`quota: ${reason}`);
+  if (/quota|exhausted|billing/i.test(reason)) return new Error(`quota: ${reason}`);
+  // Too many requests a minute clears on its own; it is not the credits.
+  if (/rate limit/i.test(reason)) return new Error(`busy: ${reason}`);
   if (/api key|permission|unauthori[sz]ed/i.test(reason)) return new Error(`api key: ${reason}`);
   // 1007: the setup was refused. 1008: policy. Neither changes on a retry.
   if (code === 1007 || code === 1008) return new Error(reason || `Gemini refused the session (${code})`);

@@ -48,7 +48,7 @@ export type VoiceAction = { tool: string; arguments: Record<string, unknown> };
 export class VoiceUnavailableError extends Error {
   constructor(
     message: string,
-    readonly reason: 'quota' | 'unconfigured' | 'server',
+    readonly reason: 'quota' | 'busy' | 'unconfigured' | 'server',
   ) {
     super(message);
     this.name = 'VoiceUnavailableError';
@@ -58,6 +58,13 @@ export class VoiceUnavailableError extends Error {
 /** Reads a server error message and says whether it can be retried at all. */
 function classifyFailure(message: string, status: number): VoiceUnavailableError | null {
   const m = message.toLowerCase();
+  // Our own server's rate limiter answers 429 too ("Voice rate limit
+  // exceeded"), and it clears within a minute. Telling the user the credits
+  // ran out sent testers looking for a billing problem that was not there.
+  // A real quota from Google or ElevenLabs says "quota" in its message.
+  if (m.includes('rate limit') && !m.includes('quota')) {
+    return new VoiceUnavailableError(message, 'busy');
+  }
   if (m.includes('no credits') || m.includes('quota') || m.includes('429') || status === 429) {
     return new VoiceUnavailableError(message, 'quota');
   }

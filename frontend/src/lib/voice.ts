@@ -16,6 +16,12 @@ import { storage } from './storage';
 import { monthKey, moneyForAssistant, shiftMonth } from './finance';
 import { sameItem } from './shopping';
 import { readRecurrence, wholeSeriesScope } from './series';
+import { extraRemindersFrom, readExtraReminders } from './prep';
+import { taskPriority } from './projects';
+
+// The meeting-prep card is parsed in prep.ts (no native imports, so it can be
+// tested); it lives here as far as the rest of the voice code is concerned.
+export { parsePrep, type PrepData } from './prep';
 
 // The voice assistant's side of the wire.
 //
@@ -628,7 +634,7 @@ export async function buildSnapshotWithProfile() {
  * shopping list, this month's and last month's money, the debts and budgets.
  */
 export async function buildSnapshot() {
-  const [{ tasks }, { events }, { items }, { entries }, { debts }, budgets, monthBudgets, profile] =
+  const [{ tasks }, { events }, { items }, { entries }, { debts }, budgets, monthBudgets, profile, { projects }] =
     await Promise.all([
       api.listTasks(),
       api.listEvents(),
@@ -638,7 +644,16 @@ export async function buildSnapshot() {
       api.getBudgets(),
       api.getMonthBudgets(),
       storage.getProfile(),
+      api.listProjects(),
     ]);
+  // A project with work left stays whole in the agenda — its far-off and
+  // finished tasks included — because a plan read with holes in it shows a
+  // chain that is not there. Once everything in it is done it ages out like
+  // any other finished task.
+  const openProjects = new Set(
+    tasks.filter((t) => !t.deletedAt && t.projectId && !t.isDone).map((t) => t.projectId as string),
+  );
+  const inOpenProject = (t: { projectId?: string }) => !!t.projectId && openProjects.has(t.projectId);
   // Two months is enough for "how much this month" and "compared to last".
   const since = shiftMonth(monthKey(), -1);
 
@@ -671,8 +686,7 @@ export async function buildSnapshot() {
 
   return {
     tasks: live(tasks)
-      .filter(stillRelevant)
-      .filter((t) => inWindow(t.dueAt))
+      .filter((t) => inOpenProject(t) || (stillRelevant(t) && inWindow(t.dueAt)))
       .slice(0, 120)
       .map((t) => ({
         id: t.id,
@@ -684,7 +698,15 @@ export async function buildSnapshot() {
         // uses it to notice a pattern instead of silently moving it again.
         postponeCount: t.postponeCount ?? 0,
         lastPostponedAt: t.lastPostponedAt ?? null,
+        // Old tasks carry priority as a "[High]" note prefix; the field wins.
+        ...(taskPriority(t) ? { priority: taskPriority(t) } : {}),
+        ...(t.projectId ? { projectId: t.projectId } : {}),
+        ...(t.dependsOn?.length ? { dependsOn: t.dependsOn } : {}),
+        ...(t.durationMinutes ? { durationMinutes: t.durationMinutes } : {}),
       })),
+    projects: projects
+      .filter((p) => openProjects.has(p.id))
+      .map((p) => ({ id: p.id, title: p.title, deadline: p.deadline ?? null })),
     events: live(events)
       .filter((e) => inWindow(e.startsAt))
       .slice(0, 120)
@@ -953,15 +975,22 @@ export async function applyActions(actions: VoiceAction[]): Promise<AppliedChang
           if (!title) break;
           const priority = asString(args.priority);
           const notes = asString(args.notes);
-          const id = uuid();
+          // A project's task arrives with the id its dependents already point at.
+          const id = asString(args.taskId) ?? uuid();
+          const dependsOn = Array.isArray(args.dependsOn)
+            ? args.dependsOn.filter((d): d is string => typeof d === 'string')
+            : [];
+          const minutes = typeof args.durationMinutes === 'number' ? args.durationMinutes : 0;
           await api.createTask({
             id,
             title,
-            // Priority rides along in the notes, the way the entry form writes it.
-            ...(notes || priority
-              ? { notes: priority ? `[${priority}] ${notes ?? ''}`.trim() : notes! }
-              : {}),
+            ...(notes ? { notes } : {}),
+            // A field of its own now; the entry form reads the old note prefix too.
+            ...(priority === 'Low' || priority === 'Medium' || priority === 'High' ? { priority } : {}),
             ...(isoOrUndefined(args.dueAt) ? { dueAt: isoOrUndefined(args.dueAt)! } : {}),
+            ...(asString(args.projectId) ? { projectId: asString(args.projectId)! } : {}),
+            ...(dependsOn.length > 0 ? { dependsOn } : {}),
+            ...(minutes > 0 ? { durationMinutes: minutes } : {}),
             updatedAt: new Date().toISOString(),
           });
           applied.push({
@@ -985,7 +1014,9 @@ export async function applyActions(actions: VoiceAction[]): Promise<AppliedChang
           // She sometimes restates a value she was not asked to change; writing
           // it back would bump updatedAt for nothing.
           if (!changesAnything(before as unknown as Record<string, unknown>, patch)) break;
-          await api.updateTask(id, patch);
+          // A task that moved because one it waits for moved did not slip itself.
+          const cascade = args.cascade === true;
+          await api.updateTask(id, cascade ? { ...patch, cascade } : patch);
           applied.push({
             title: before.title,
             destructive: false,
@@ -995,9 +1026,25 @@ export async function applyActions(actions: VoiceAction[]): Promise<AppliedChang
                   title: before.title,
                   notes: before.notes,
                   dueAt: before.dueAt,
+                  cascade,
                 })
                 .then(() => undefined),
           });
+          break;
+        }
+
+        case 'create_project': {
+          const title = asString(args.title);
+          const id = asString(args.projectId);
+          if (!title || !id) break;
+          await api.createProject({
+            id,
+            title,
+            ...(asString(args.deadline) ? { deadline: asString(args.deadline)! } : {}),
+          });
+          // Its tasks are the create_task actions that follow; undoing the
+          // project undoes each of those as well, one at a time.
+          applied.push({ title, destructive: false, undo: () => api.deleteProject(id) });
           break;
         }
 
@@ -1386,6 +1433,27 @@ export async function applyActions(actions: VoiceAction[]): Promise<AppliedChang
             destructive: true,
             // The row as it was, place and series included.
             undo: () => api.restoreEvents([before]),
+          });
+          break;
+        }
+
+        case 'set_event_reminders': {
+          // Replaces the extra reminders (an empty list clears them). The
+          // moments are the event's own start less the minutes asked for; one
+          // already past is dropped. The ordinary reminder is not touched.
+          const id = asString(args.id);
+          if (!id) break;
+          const before = await findEvent(id);
+          if (!before) break;
+          const extraReminders = extraRemindersFrom(before.startsAt, args.reminders);
+          // Nothing usable asked for and nothing to clear: no change to report.
+          if (extraReminders.length === 0 && (before.extraReminders ?? []).length === 0) break;
+          const was = readExtraReminders(before.extraReminders);
+          await api.updateEvent(id, { extraReminders });
+          applied.push({
+            title: before.title,
+            destructive: false,
+            undo: () => api.updateEvent(id, { extraReminders: was }).then(() => undefined),
           });
           break;
         }

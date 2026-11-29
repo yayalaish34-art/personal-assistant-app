@@ -34,6 +34,17 @@ import {
   reviewMarkPaid,
   reviewMoneyEntryDate,
 } from './budget.js';
+import { PREP_ARG_SCHEMAS, PREP_RULES, PREP_TOOLS, answerPlanPrep } from './prep.js';
+import {
+  PROJECT_ARG_SCHEMAS,
+  PROJECT_PROMPT_LINES,
+  PROJECT_TOOLS,
+  answerCreateProject,
+  answerDelayTask,
+  answerProjectStatus,
+  describeProjects,
+  describeTaskExtras,
+} from './projects.js';
 
 /**
  * The one way past the "too close to an event with no place" check. Only
@@ -94,10 +105,27 @@ export const snapshotSchema = z.object({
         postponeCount: z.number().int().min(0).default(0),
         /** When the last postponement happened, if any. ISO-8601. */
         lastPostponedAt: z.string().nullish(),
+        // Projects (see projects.ts): all optional, so an older install is unchanged.
+        projectId: z.string().nullish(),
+        /** Ids of the tasks this one waits for. */
+        dependsOn: z.array(z.string()).max(30).nullish(),
+        durationMinutes: z.number().positive().finite().nullish(),
+        priority: z.enum(['Low', 'Medium', 'High']).nullish(),
       }),
     )
     .max(200)
     .default([]),
+  /** Projects: a plan whose tasks wait on each other. */
+  projects: z
+    .array(
+      z.object({
+        id: z.string().min(1),
+        title: z.string(),
+        deadline: z.string().nullish(),
+      }),
+    )
+    .max(50)
+    .optional(),
   events: z
     .array(
       z.object({
@@ -421,6 +449,10 @@ export const ACTION_TOOLS = [
   },
   // set_monthly_budget, mark_paid, budget_status — defined in budget.ts.
   ...BUDGET_TOOLS,
+  // plan_prep, set_event_reminders — defined in prep.ts.
+  ...PREP_TOOLS,
+  // create_project, delay_task, project_status — defined in projects.ts.
+  ...PROJECT_TOOLS,
   {
     type: 'function' as const,
     function: {
@@ -1340,6 +1372,10 @@ const ARG_SCHEMAS = {
   }),
   // set_monthly_budget, mark_paid, budget_status — defined in budget.ts.
   ...BUDGET_ARG_SCHEMAS,
+  // plan_prep, set_event_reminders — defined in prep.ts.
+  ...PREP_ARG_SCHEMAS,
+  // create_project, delay_task, project_status — defined in projects.ts.
+  ...PROJECT_ARG_SCHEMAS,
   check_shopping_item: z.object({ id: z.string().min(1), matchTitle: z.string().min(1) }),
   remove_shopping_item: z.object({ id: z.string().min(1), matchTitle: z.string().min(1) }),
   delete_money_entry: z.object({ id: z.string().min(1), matchTitle: z.string().min(1) }),
@@ -1613,8 +1649,10 @@ const ID_SOURCE: Partial<Record<ActionName, IdSource>> = {
   update_task: 'tasks',
   complete_task: 'tasks',
   delete_task: 'tasks',
+  delay_task: 'tasks',
   update_event: 'events',
   delete_event: 'events',
+  set_event_reminders: 'events',
   check_shopping_item: 'shopping',
   remove_shopping_item: 'shopping',
   delete_money_entry: 'money',
@@ -1707,7 +1745,7 @@ export function alreadyOnAgenda(
  * one.
  */
 export interface VoiceAction {
-  tool: ActionName | 'offer_times';
+  tool: ActionName | 'offer_times' | 'present_prep';
   arguments: Record<string, unknown>;
 }
 
@@ -1832,10 +1870,11 @@ export function describeSnapshot(snapshot: Snapshot, timezone: string, now?: Dat
           (t) =>
             `- [${t.id}] ${t.title} — due ${when(t.dueAt)}${t.isDone ? ' (done)' : ''}${
               t.postponeCount > 0 ? ` (postponed ${t.postponeCount}×)` : ''
-            }${t.notes ? ` — ${t.notes}` : ''}`,
+            }${describeTaskExtras(t, snapshot)}${t.notes ? ` — ${t.notes}` : ''}`,
         )
         .join('\n')
     : '- (none)';
+  const projects = describeProjects(snapshot, timezone);
 
   const events = snapshot.events.length
     ? snapshot.events
@@ -1850,7 +1889,7 @@ export function describeSnapshot(snapshot: Snapshot, timezone: string, now?: Dat
         .join('\n')
     : '- (none)';
 
-  return `TASKS:\n${tasks}\n\nCALENDAR:\n${events}`;
+  return `TASKS:\n${tasks}\n\n${projects ? `${projects}\n\n` : ''}CALENDAR:\n${events}`;
 }
 
 /** YYYY-MM of an instant, in the user's zone. */
@@ -1987,7 +2026,7 @@ function describeProfile(p: Profile): string {
     `- Asleep ${hour(p.sleepStartHour)}–${hour(p.sleepEndHour)}. Never propose anything in there.`,
     `- Likes ${p.bufferMinutes} minutes between one thing and the next.`,
     `- Task reminders fire ${p.taskReminderMinutes === 0 ? 'exactly at the due time' : `${p.taskReminderMinutes} minutes before the due time`}. Mention this when creating a dated task so they know what to expect.`,
-    `- Needs ${p.prepTimeMinutes} minutes to get ready in the morning (shower, dress, coffee). When they ask "when should I leave" or "when should I start getting ready" for a morning event, subtract both this prep time and the travel time from the event's start. The app also fires a warm "time to start getting ready" nudge automatically at that moment.`,
+    `- Needs ${p.prepTimeMinutes} minutes to get ready in the morning (shower, dress, coffee). When they ask "when should I leave" or "when should I start getting ready" for an event, call plan_prep — it applies this prep time and the real travel time; never subtract them yourself. The app also fires a warm "time to start getting ready" nudge automatically at that moment.`,
   ];
   if (p.eventTypes.length) {
     lines.push(`- Their days are mostly: ${p.eventTypes.join(', ')}.`);
@@ -2434,6 +2473,8 @@ export function buildSystemPrompt(input: {
         ]
       : []),
     ...WHERE_TO_BUY_RULES,
+    ...PREP_RULES,
+    ...PROJECT_PROMPT_LINES,
     ...(input.profile
       ? ['HOW THEIR WEEK IS SHAPED:', describeProfile(input.profile), '']
       : []),
@@ -2743,6 +2784,14 @@ export async function executeToolCall(
       return answered(await answerNearbySearch(args, input));
     case 'check_travel':
       return answered(await answerTravelCheck(args, input));
+    case 'create_project':
+      return answered(answerCreateProject(args, input, actions));
+    case 'delay_task':
+      return answered(answerDelayTask(args, input, actions));
+    case 'project_status':
+      return answered(answerProjectStatus(args, input, actions));
+    case 'plan_prep':
+      return answered(await answerPlanPrep(args, input, actions));
     case 'suggest_opportunity':
       return answered(await answerSuggestOpportunity(args, input, actions));
     case 'check_weather':

@@ -21,7 +21,7 @@ import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import * as Haptics from 'expo-haptics';
 import { LinearGradient } from 'expo-linear-gradient';
 import Svg, { Circle, Path } from 'react-native-svg';
-import { Trash2, X, Mic, Undo2, RotateCcw, Send, CheckCheck, Check, Clock, ArrowUpRight, ArrowDownLeft, Sun, Cloud, CloudRain, CloudLightning, Snowflake, CloudSun, Wind, CloudFog, TrendingUp, TrendingDown, Minus, Star, CalendarDays, ListTodo, ShoppingCart, Wallet, MapPin, Navigation, CalendarClock, HandCoins } from 'lucide-react-native';
+import { Trash2, X, Mic, Undo2, RotateCcw, Send, CheckCheck, Check, Clock, ArrowUpRight, ArrowDownLeft, Sun, Cloud, CloudRain, CloudLightning, Snowflake, CloudSun, Wind, CloudFog, TrendingUp, TrendingDown, Minus, Star, CalendarDays, ListTodo, ShoppingCart, Wallet, MapPin, Navigation, CalendarClock, HandCoins, Bell } from 'lucide-react-native';
 
 import { Glow } from '../components/ui';
 import { api } from '../lib/api';
@@ -29,6 +29,7 @@ import { formatMoney } from '../lib/currency';
 import { storage } from '../lib/storage';
 import { useVoiceSession, type Line } from '../lib/useVoiceSession';
 import type { BreakdownItem, BreakdownSection } from '../lib/voice';
+import { prepRow, prepSummary } from '../lib/prep';
 import { useKeyboardLift } from '../lib/useKeyboardLift';
 import type { RootStackParamList } from '../navigation';
 import { colors, spacing, font, NIGHT, VOICE, themed } from '../theme';
@@ -361,6 +362,7 @@ export default function AssistantScreen() {
     state, lines, level, error, undoable,
     toggle, send, chooseTime, chooseCard, checkItem, settleDebt, undoLast, startOver, restart, end,
     toggleDeletePick, deletePicked, undoDeleted,
+    setPrepReminders,
     approveChanges, cancelChanges, toggleApprovalItem,
     setTyping,
   } =
@@ -632,7 +634,7 @@ export default function AssistantScreen() {
     const showOffer = offer && offer.options.length > 0;
     const showCards = line.cards && line.cards.items.length > 0;
     const showBreakdown = line.breakdown && line.breakdown.length > 0;
-    const hasVisual = showOffer || showCards || line.checklist || line.deletePicker || line.approval || line.confirmation || line.budget || line.timeline || line.debtSummary || line.weather || line.summary || showBreakdown;
+    const hasVisual = showOffer || showCards || line.checklist || line.deletePicker || line.approval || line.confirmation || line.budget || line.timeline || line.debtSummary || line.weather || line.summary || line.prep || showBreakdown;
 
     if (line.role === 'user') {
       return (
@@ -841,6 +843,12 @@ export default function AssistantScreen() {
                             {item.detail}
                           </Text>
                         ) : null}
+                        {/* A project's tasks, listed under its row. */}
+                        {item.lines?.map((l, n) => (
+                          <Text key={n} style={[styles.cardDetail, start]} numberOfLines={2}>
+                            {`${n + 1}. ${l}`}
+                          </Text>
+                        ))}
                       </View>
                     </Pressable>
                   </Entrance>
@@ -1029,6 +1037,71 @@ export default function AssistantScreen() {
                   </View>
                 </Entrance>
               ))}
+            </View>
+          ) : null}
+
+          {line.prep ? (
+            <View
+              style={[styles.offerStack, line.text ? styles.offerStackSpaced : null]}
+              accessible
+              accessibilityLabel={`${line.prep.title}: ${prepSummary(line.prep, t)}`}
+            >
+              <Text style={[styles.cardTitle, start]} numberOfLines={2}>
+                {t('prep.title', { title: line.prep.title })}
+              </Text>
+              {line.prep.from ? (
+                <Text style={[styles.cardDetail, start]} numberOfLines={1}>
+                  {t(`prep.from.${line.prep.from.kind}`, { label: line.prep.from.label })}
+                </Text>
+              ) : null}
+              {line.prep.steps.map((step, i) => {
+                const row = prepRow(step, line.prep!, t);
+                return (
+                  <Entrance key={`${step.kind}-${i}`} delay={140 + i * 50} from={12}>
+                    <View style={[styles.timelineRow, step.passed && styles.prepRowPassed]}>
+                      <View
+                        style={[
+                          styles.timelineDot,
+                          (step.kind === 'travel' || step.kind === 'park') && styles.prepDotMinor,
+                          (step.kind === 'leave' || step.kind === 'prep') && styles.prepDotKey,
+                        ]}
+                      />
+                      <Text style={[styles.timelineTime, styles.prepValue]}>⁦{row.value}⁩</Text>
+                      <View style={styles.prepLabelBox}>
+                        <Text style={[styles.timelineTitle, start]} numberOfLines={2}>{row.label}</Text>
+                        {row.note ? <Text style={[styles.cardDetail, start]} numberOfLines={1}>{row.note}</Text> : null}
+                      </View>
+                    </View>
+                  </Entrance>
+                );
+              })}
+              {line.prep.estimate ? (
+                <Text style={[styles.cardDetail, start]}>{t('prep.estimateNote')}</Text>
+              ) : null}
+              {/* No button on an earlier visit's card: the meeting may have moved since. */}
+              {line.prep.eventId && line.prep.reminders.length > 0 && !line.restored ? (
+                <Pressable
+                  onPress={() => setPrepReminders(line.id)}
+                  disabled={line.prep.remindersSet}
+                  style={({ pressed }) => [
+                    styles.approveButton,
+                    line.prep!.remindersSet && styles.prepButtonDone,
+                    pressed && styles.offerRowPressed,
+                  ]}
+                  accessibilityRole="button"
+                  accessibilityState={{ disabled: Boolean(line.prep.remindersSet) }}
+                  accessibilityLabel={t(line.prep.remindersSet ? 'prep.remindersSet' : 'prep.setReminders')}
+                >
+                  {line.prep.remindersSet ? (
+                    <Check color={VOICE.ink} size={16} strokeWidth={2.5} />
+                  ) : (
+                    <Bell color="#FFFFFF" size={16} strokeWidth={2.2} />
+                  )}
+                  <Text style={line.prep.remindersSet ? styles.cancelButtonText : styles.deleteButtonText}>
+                    {t(line.prep.remindersSet ? 'prep.remindersSet' : 'prep.setReminders')}
+                  </Text>
+                </Pressable>
+              ) : null}
             </View>
           ) : null}
 
@@ -1747,6 +1820,14 @@ const styles = themed(() =>
     },
     timelineTime: { fontSize: 14, ...font(700), color: VOICE.meta, minWidth: 76 },
     timelineTitle: { fontSize: 15, ...font(500), color: VOICE.ink, flex: 1 },
+
+    // ── Meeting plan ──
+    prepValue: { minWidth: 92 },
+    prepLabelBox: { flex: 1 },
+    prepRowPassed: { opacity: 0.45 },
+    prepDotMinor: { width: 6, height: 6, borderRadius: 3, opacity: 0.55 },
+    prepDotKey: { width: 10, height: 10, borderRadius: 5 },
+    prepButtonDone: { backgroundColor: VOICE.chrome },
 
     // ── Debt cards ──
     debtRow: {

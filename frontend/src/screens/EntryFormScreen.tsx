@@ -42,6 +42,7 @@ import {
   to12h,
 } from '../lib/tasks';
 import { findOverlapHits, type OverlapHit } from '../lib/overlap';
+import { projectContext } from '../lib/projects';
 import type { RootStackParamList } from '../navigation';
 import {
   colors,
@@ -154,6 +155,8 @@ export default function EntryFormScreen() {
   const [title, setTitle] = useState('');
   const [body, setBody] = useState('');
   const [priority, setPriority] = useState<Priority | null>('Medium');
+  /** Tasks only: the project it belongs to and what it still waits for (read-only). */
+  const [projectInfo, setProjectInfo] = useState<{ project: string | null; waitsFor: string[] } | null>(null);
   /** Tasks only: when work on it begins. Left blank if there is none. */
   const [startDate, setStartDate] = useState('');
   const [startTime, setStartTime] = useState('');
@@ -270,7 +273,13 @@ export default function EntryFormScreen() {
           const parsed = parsePriority(row.notes);
           setTitle(row.title);
           setBody(parsed.text);
-          setPriority(parsed.priority);
+          // The field when the task has one; older tasks keep it in the note.
+          setPriority(row.priority ?? parsed.priority);
+          if (row.projectId || row.dependsOn?.length) {
+            const { projects } = await api.listProjects();
+            if (!active) return;
+            setProjectInfo(projectContext(row, tasks, projects));
+          }
           if (row.dueAt) {
             const d = new Date(row.dueAt);
             setDate(toDateStr(d));
@@ -331,7 +340,9 @@ export default function EntryFormScreen() {
       // idempotent server-side (200 on same-id replay, 409 across users).
       const id = editingId ?? uuid();
       const updatedAt = nowIso();
-      const notes = withPriority(body, priority);
+      // A task keeps its priority in a field of its own; saving one that still
+      // has the old "[High]" note prefix moves it there. Events keep the prefix.
+      const notes = withPriority(body, isTask ? null : priority);
       /** The clashing event to open once this one is saved, if asked. */
       let moveNext: string | null = null;
 
@@ -345,12 +356,21 @@ export default function EntryFormScreen() {
           await api.updateTask(id, {
             title: title.trim(),
             notes,
+            priority,
             startAt: startAt ?? null,
             dueAt: dueAt ?? null,
             updatedAt,
           });
         } else {
-          await api.createTask({ id, title: title.trim(), notes, startAt, dueAt, updatedAt });
+          await api.createTask({
+            id,
+            title: title.trim(),
+            notes,
+            startAt,
+            dueAt,
+            updatedAt,
+            ...(priority ? { priority } : {}),
+          });
         }
       } else {
         if (!date.trim()) {
@@ -842,6 +862,21 @@ export default function EntryFormScreen() {
           </Entrance>
         ) : null}
 
+        {/* ── Project (tasks that belong to one) ── read-only: which plan it is
+            part of and what it still waits for. */}
+        {isTask && projectInfo && (projectInfo.project || projectInfo.waitsFor.length > 0) ? (
+          <View style={styles.fieldGap}>
+            {projectInfo.project ? (
+              <Text style={[styles.projectNote, align]}>{t('project.formProject', { name: projectInfo.project })}</Text>
+            ) : null}
+            {projectInfo.waitsFor.length > 0 ? (
+              <Text style={[styles.projectNote, align]}>
+                {t('project.formWaits', { names: projectInfo.waitsFor.join(', ') })}
+              </Text>
+            ) : null}
+          </View>
+        ) : null}
+
         {/* ── Priority ── */}
         <Entrance delay={at(isTask ? 7 : 8)} from={RISE}>
           <Text style={[styles.label, align]}>{t('form.priority')}</Text>
@@ -992,6 +1027,7 @@ const styles = themed(() =>
       color: colors.danger,
       marginTop: 6,
     },
+    projectNote: { ...font(500), fontSize: 14, color: colors.textMuted, marginTop: 2 },
     /** A date and its time side by side: the date has the longer words. */
     dateCol: { flex: 1.5 },
     timeCol: { flex: 1 },

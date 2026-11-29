@@ -10,6 +10,8 @@ import {
 import { guessCategory, HISTORY_CAP, normalizeName, type ShoppingHistory } from './shopping';
 import { missingRecurring, type Budgets, type MonthBudgets } from './finance';
 import { getVoiceLanguage } from './i18n';
+import type { Project, TaskPriority } from './projects';
+import { shiftExtraReminders, type ExtraReminder } from './prep';
 
 import { resolvePlacePoint } from './places';
 import {
@@ -65,6 +67,8 @@ const KEYS = {
   chat: '@pa/chat',
   /** Repeating events: one definition per series (see lib/series.ts). */
   series: '@pa/series',
+  /** Projects: a plan whose tasks wait on each other (see lib/projects.ts). */
+  projects: '@pa/projects',
   user: '@pa/user',
   seeded: '@pa/seeded',
   seededWeek: '@pa/seededWeek',
@@ -132,7 +136,20 @@ export type Task = {
   postponeCount?: number;
   /** The last time the user pushed this task later. ISO-8601. */
   lastPostponedAt?: string | null;
+  /**
+   * Priority as a field of its own. Tasks saved before it existed carry it as
+   * a "[High] " prefix in `notes` instead; read either through `taskPriority`.
+   */
+  priority?: TaskPriority | null;
+  /** The project this task belongs to (`@pa/projects`), if any. */
+  projectId?: string;
+  /** Ids of the tasks that must be done before this one can start. */
+  dependsOn?: string[];
+  /** How long the work takes; a due set by a plan is the end of that block. */
+  durationMinutes?: number;
 };
+
+export type { Project } from './projects';
 
 export type Event = {
   id: string;
@@ -154,6 +171,13 @@ export type Event = {
   /** When the user marked the event as finished, if before the planned end. */
   endedAt: string | null;
   reminderMinutesBefore: number | null;
+  /**
+   * Reminders on top of the ordinary one — "time to get ready", "time to
+   * leave", or the user's own. Device-side only, like every reminder: each is
+   * a local notification (notifications.ts), rescheduled whenever the event
+   * is saved, shifted with the event when it moves, and cancelled with it.
+   */
+  extraReminders?: ExtraReminder[];
   /** Set on every occurrence of a repeating event; they share one id. */
   seriesId?: string;
   /** How the series repeats — a copy on each occurrence, so it can be shown without a lookup. */
@@ -953,11 +977,18 @@ function patchEventRow(
   const placeChanged =
     patch.location !== undefined &&
     (patch.location ?? '').trim().toLowerCase() !== (row.location ?? '').trim().toLowerCase();
+  // Moving an event moves its extra reminders with it, each staying as far
+  // from the start as it was — unless this very patch sets them afresh.
+  const shifted =
+    patch.extraReminders === undefined && patch.startsAt !== undefined
+      ? shiftExtraReminders(row.extraReminders, Date.parse(patch.startsAt) - Date.parse(row.startsAt))
+      : undefined;
   return {
     placeChanged,
     row: {
       ...row,
       ...patch,
+      ...(shifted ? { extraReminders: shifted } : {}),
       ...(placeChanged ? { locationLat: null, locationLng: null, locationPlaceId: null } : {}),
       updatedAt: patch.updatedAt ?? nowIso(),
     },
@@ -1363,6 +1394,10 @@ export const api = {
     startAt?: string;
     dueAt?: string;
     updatedAt: string;
+    priority?: TaskPriority;
+    projectId?: string;
+    dependsOn?: string[];
+    durationMinutes?: number;
   }) => {
     const rows = await readList<Task>(KEYS.tasks);
     // Same id twice is a no-op, keeping the old create-is-idempotent rule.
@@ -1379,6 +1414,10 @@ export const api = {
       createdAt: nowIso(),
       updatedAt: t.updatedAt,
       deletedAt: null,
+      ...(t.priority ? { priority: t.priority } : {}),
+      ...(t.projectId ? { projectId: t.projectId } : {}),
+      ...(t.dependsOn && t.dependsOn.length > 0 ? { dependsOn: t.dependsOn } : {}),
+      ...(t.durationMinutes ? { durationMinutes: t.durationMinutes } : {}),
     };
     await writeList(KEYS.tasks, [task, ...rows]);
     // Reminders are scheduled here rather than in the screens, so a task the
@@ -1391,10 +1430,13 @@ export const api = {
 
   updateTask: async (
     id: string,
-    patch: Partial<Pick<Task, 'title' | 'notes' | 'startAt' | 'dueAt' | 'isDone'>> & {
+    rawPatch: Partial<Pick<Task, 'title' | 'notes' | 'startAt' | 'dueAt' | 'isDone' | 'priority'>> & {
       updatedAt?: string;
+      /** Moved because a task it waits for moved: not a slip, so not counted as one. */
+      cascade?: boolean;
     },
   ) => {
+    const { cascade, ...patch } = rawPatch;
     const rows = await readList<Task>(KEYS.tasks);
     const i = rows.findIndex((r) => r.id === id);
     if (i === -1) throw new ApiError(404, 'NOT_FOUND', 'Task not found');
@@ -1404,6 +1446,7 @@ export const api = {
     // being added for the first time; only an actual move to a later moment.
     const prev = rows[i];
     const movedLater =
+      !cascade &&
       !prev.isDone &&
       !patch.isDone &&
       typeof patch.dueAt === 'string' &&
@@ -1431,6 +1474,32 @@ export const api = {
     );
     void cancelReminder(id);
     triggerGeofenceRefresh();
+  },
+
+  // ── Projects ──
+  listProjects: async () => ({ projects: await readList<Project>(KEYS.projects) }),
+
+  /** Same id twice is a no-op, like every create here. */
+  createProject: async (p: { id: string; title: string; deadline?: string }) => {
+    const rows = await readList<Project>(KEYS.projects);
+    const existing = rows.find((r) => r.id === p.id);
+    if (existing) return existing;
+    const project: Project = {
+      id: p.id,
+      title: p.title,
+      ...(p.deadline ? { deadline: p.deadline } : {}),
+      createdAt: nowIso(),
+    };
+    await writeList(KEYS.projects, [...rows, project]);
+    return project;
+  },
+
+  deleteProject: async (id: string) => {
+    const rows = await readList<Project>(KEYS.projects);
+    await writeList(
+      KEYS.projects,
+      rows.filter((r) => r.id !== id),
+    );
   },
 
   // ── Events ──
@@ -1924,6 +1993,7 @@ export const api = {
       KEYS.tasks,
       KEYS.events,
       KEYS.series,
+      KEYS.projects,
       KEYS.notes,
       KEYS.shopping,
       KEYS.money,

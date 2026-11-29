@@ -3,6 +3,7 @@ import * as Notifications from 'expo-notifications';
 import { Platform } from 'react-native';
 
 import { t } from './i18n';
+import { minutesBeforeStart, readExtraReminders, type ExtraReminder } from './prep';
 import { REMINDER_CHANNEL, requestNotifications } from './permissions';
 import { storage } from './storage';
 import { estimateTravelMinutes, estimateWithTraffic, eventPoint } from './travel';
@@ -70,17 +71,29 @@ async function ensurePermission(): Promise<boolean> {
   return (await requestNotifications()) === 'granted';
 }
 
-/** Drops the reminder belonging to a row, if it has one. */
+/** The handle key of an event's n-th extra reminder (see `scheduleEventExtraReminders`). */
+const extraKey = (eventId: string, n: number) => `extra-${eventId}-${n}`;
+
+/**
+ * Drops the reminder belonging to a row, if it has one — and, for an event,
+ * every extra reminder it carries. They share the row's id as a prefix, so
+ * deleting, ending or re-timing an event, which all cancel by its id, can
+ * never leave a "time to get ready" ringing for a meeting that is gone.
+ */
 export async function cancelReminder(rowId: string): Promise<void> {
   const handles = await readHandles();
-  const handle = handles[rowId];
-  if (!handle) return;
-  try {
-    await Notifications.cancelScheduledNotificationAsync(handle);
-  } catch {
-    /* already fired or already gone */
+  const keys = [rowId, ...Object.keys(handles).filter((k) => k.startsWith(`extra-${rowId}-`))].filter(
+    (k) => handles[k],
+  );
+  if (keys.length === 0) return;
+  for (const key of keys) {
+    try {
+      await Notifications.cancelScheduledNotificationAsync(handles[key]);
+    } catch {
+      /* already fired or already gone */
+    }
+    delete handles[key];
   }
-  delete handles[rowId];
   await writeHandles(handles);
 }
 
@@ -141,10 +154,16 @@ export async function scheduleReminder(input: {
   at: Date;
   /** The event/task time itself — a sleep-hour shift stops here. */
   notAfter?: Date;
+  /**
+   * Ring at exactly `at`, sleep hours or not. For a moment the user chose or
+   * was told to the minute ("leave at 05:30 for the flight"): moving it to
+   * wake time would make it useless.
+   */
+  exact?: boolean;
 }): Promise<void> {
   await cancelReminder(input.rowId);
 
-  const adjusted = await respectSleepHours(input.at, input.notAfter);
+  const adjusted = input.exact ? input.at : await respectSleepHours(input.at, input.notAfter);
   if (Number.isNaN(adjusted.getTime()) || adjusted.getTime() <= Date.now()) return;
   if (!(await ensurePermission())) return;
 
@@ -218,12 +237,16 @@ export async function scheduleEventReminder(event: {
   locationLat?: number | null;
   locationLng?: number | null;
   reminderMinutesBefore: number | null;
+  /** Reminders set on top of the ordinary one (see `scheduleEventExtraReminders`). */
+  extraReminders?: ExtraReminder[];
 }): Promise<void> {
   if (event.reminderMinutesBefore === null || event.reminderMinutesBefore === undefined) {
     await cancelReminder(event.id);
     // The "time to leave" buzz only exists alongside an ordinary reminder, so
     // choosing "no reminder" in the form must take that one down too.
     await cancelReminder(`leave-${event.id}`);
+    // The extras were asked for by name, so they outlive "no ordinary reminder".
+    await scheduleEventExtraReminders(event);
     return;
   }
   const starts = new Date(event.startsAt).getTime();
@@ -256,6 +279,48 @@ export async function scheduleEventReminder(event: {
   // only when the leave moment is far enough from the prep reminder to be
   // its own thing — otherwise one notification is enough.
   await scheduleEventLeaveReminder(event);
+  await scheduleEventExtraReminders(event);
+}
+
+/**
+ * The reminders an event carries on top of its ordinary one — "time to get
+ * ready" and "time to leave" from a meeting plan, or the user's own. Each is
+ * its own notification, keyed `extra-<event id>-<n>`, so `cancelReminder(<event
+ * id>)` takes them all down with the event. They are scheduled afresh every
+ * time the event is (any edit, a move included, passes through here), so what
+ * rings always matches what is stored. A moment already gone schedules nothing.
+ */
+export async function scheduleEventExtraReminders(event: {
+  id: string;
+  title: string;
+  startsAt: string;
+  location?: string | null;
+  extraReminders?: ExtraReminder[];
+}): Promise<void> {
+  const extras = readExtraReminders(event.extraReminders);
+  if (extras.length === 0) return;
+  const starts = new Date(event.startsAt).getTime();
+  if (Number.isNaN(starts)) return;
+  const place = event.location?.trim() ?? '';
+  for (const [n, extra] of extras.entries()) {
+    const at = new Date(extra.at);
+    if (at.getTime() <= Date.now() || at.getTime() >= starts) continue;
+    const minutes = minutesBeforeStart(extra.at, event.startsAt);
+    const body =
+      extra.label === 'prep'
+        ? t('prep.notifyPrep', { title: event.title, minutes })
+        : extra.label === 'leave'
+          ? t(place ? 'prep.notifyLeavePlace' : 'prep.notifyLeave', { title: event.title, place, minutes })
+          : t('notify.eventBody', { title: event.title, minutes });
+    await scheduleReminder({
+      rowId: extraKey(event.id, n),
+      title: t('notify.eventTitle'),
+      body,
+      at,
+      notAfter: new Date(starts),
+      exact: true,
+    });
+  }
 }
 
 /**
@@ -263,6 +328,9 @@ export async function scheduleEventReminder(event: {
  * a `location`. Separate id from the main reminder so both can co-exist; a
  * null estimate (no permission, no fix, unknown place, nearby) cancels this
  * one silently and leaves the ordinary prep reminder in place.
+ *
+ * An event that already has a "leave" reminder of its own (from a meeting
+ * plan) does not get this one as well: two buzzes for the same moment.
  */
 export async function scheduleEventLeaveReminder(
   event: {
@@ -272,6 +340,7 @@ export async function scheduleEventLeaveReminder(
     location?: string | null;
     locationLat?: number | null;
     locationLng?: number | null;
+    extraReminders?: ExtraReminder[];
   },
   /**
    * A travel time already worked out — the live-traffic one from
@@ -281,7 +350,7 @@ export async function scheduleEventLeaveReminder(
 ): Promise<void> {
   const leaveId = `leave-${event.id}`;
   const loc = event.location?.trim();
-  if (!loc) {
+  if (!loc || readExtraReminders(event.extraReminders).some((r) => r.label === 'leave')) {
     await cancelReminder(leaveId);
     return;
   }
@@ -334,6 +403,7 @@ export async function refineLeaveRemindersWithTraffic(
     deletedAt?: string | null;
     endedAt?: string | null;
     reminderMinutesBefore?: number | null;
+    extraReminders?: ExtraReminder[];
   }[],
 ): Promise<void> {
   const now = Date.now();

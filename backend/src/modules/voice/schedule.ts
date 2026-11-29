@@ -40,6 +40,12 @@ export type ScheduleVerdict =
       ok: false;
       reason: 'clash';
       clashWith: string;
+      /**
+       * Set when, besides the clash, a journey around the new time cannot be
+       * made either. Told only the clash, the user picks a time next to it
+       * and hears about the journey on the second try.
+       */
+      travel?: TravelLeg;
       durationMinutes: number;
       options: string[];
     }
@@ -172,9 +178,10 @@ export async function reviewSchedule(
   const tightThreshold = Math.max(UNKNOWN_PLACE_MINUTES, prefs?.bufferMinutes ?? 0);
 
   const clash = findClash(proposed.startsAt, minutes, others);
-  const leg = clash
-    ? null
-    : await findImpossibleLeg(withProposal(others, proposed, proposed.startsAt, minutes));
+  // Checked even when the hour is taken: both reasons are worth saying in one
+  // go. The overlapping pair itself is skipped by findImpossibleLeg, and any
+  // Google route it asks for is behind the budget in maps/budget.ts.
+  const leg = await findImpossibleLeg(withProposal(others, proposed, proposed.startsAt, minutes));
   const tight =
     clash || leg || allowTight
       ? null
@@ -211,6 +218,7 @@ export async function reviewSchedule(
       ok: false,
       reason: 'clash',
       clashWith: clash.title,
+      ...(leg ? { travel: leg } : {}),
       durationMinutes: minutes,
       options,
     };

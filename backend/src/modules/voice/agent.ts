@@ -5147,11 +5147,16 @@ function reviewTaskTime(action: VoiceAction, snapshot: Snapshot, zone: string): 
   });
 }
 
+/** Less spare than this between two meetings is said out loud as tight. */
+const TIGHT_SPARE_MINUTES = 15;
+
 /**
  * Turns a create or move that cannot be kept into an offer of times that can.
  *
  * Returns null when there is nothing to say — a different tool, no time on it,
- * or a time that is perfectly fine — and the caller carries on unchanged.
+ * or a time that is perfectly fine with no journey to mention — and the caller
+ * carries on unchanged. A fine time with a journey either side comes back
+ * with the same action and a result that tells her how long the drive is.
  *
  * The model is told the tool did not do what it asked for, in the same shape
  * as any other refusal, so its closing sentence says the meeting was not made
@@ -5220,7 +5225,41 @@ async function reviewProposedTime(
       : undefined,
     args.confirmedTight === true,
   );
-  if (verdict.ok) return null;
+  if (verdict.ok) {
+    if (!verdict.legs?.length) return null;
+    // The booking goes through exactly as it would have; only what she hears
+    // back grows. Without this a fitting journey was never mentioned, and the
+    // person was left to work out the drive to Haifa for themselves.
+    const travel = verdict.legs.map((l) => {
+      const spare = l.availableMinutes - l.neededMinutes;
+      return {
+        from: l.fromPlace,
+        to: l.toPlace,
+        fromTitle: l.fromTitle,
+        toTitle: l.toTitle,
+        neededMinutes: l.neededMinutes,
+        availableMinutes: l.availableMinutes,
+        spareMinutes: spare,
+        drive: spokenDuration(l.neededMinutes),
+        spare: spokenDuration(spare),
+        basis: l.basis === 'route' ? 'google_route' : 'estimate',
+        tight: spare < TIGHT_SPARE_MINUTES,
+      };
+    });
+    return {
+      action,
+      result: JSON.stringify({
+        ok: true,
+        travel,
+        instruction:
+          'It is booked. Also mention the journey in one short sentence, using the drive and spare wording given: ' +
+          '"the drive from <from> to <to> takes <drive>, so you\'ll have <spare> spare". ' +
+          'When basis is "estimate" the minutes are only a straight-line minimum, not a route: give no drive time and no spare time, ' +
+          'say only that the journey from <from> to <to> should fit but traffic is unknown, so check it before leaving. ' +
+          'When tight is true, say it is tight. Do not add numbers of your own.',
+      }),
+    };
+  }
 
   const offer: VoiceAction = {
     tool: 'offer_times',

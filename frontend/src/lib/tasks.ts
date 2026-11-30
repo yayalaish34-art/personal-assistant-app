@@ -1,7 +1,8 @@
 import type { Priority } from '../theme';
 import type { Event, Task } from './api';
-import { locale } from './i18n';
+import { locale, ltr, t } from './i18n';
 import { taskPriority } from './projects';
+import { formatItemWhen, taskSchedule } from './timeRange';
 
 // Task helpers shared by the Today / Calendar / Add Task screens.
 //
@@ -90,6 +91,9 @@ export type AgendaItem = {
   endsAt?: string;
   /** Tasks only: local HH:MM it is due, which `time` is not when it has a start. */
   dueTime?: string;
+  /** Tasks only: when work begins, when that is on an earlier day than the due. */
+  startDate?: string;
+  startTime?: string;
   /** Events only: how far ahead it rings, or null for no reminder. */
   reminderMinutesBefore?: number | null;
   /** Events only: where, as typed, and where it resolved to — for "Navigate". */
@@ -124,27 +128,37 @@ export function eventToItem(e: Event): AgendaItem {
 }
 
 /** Wire task → local-time agenda item. Undated tasks get an empty time. */
-export function taskToItem(t: Task): AgendaItem {
-  const due = t.dueAt ? new Date(t.dueAt) : null;
-  const start = t.startAt ? new Date(t.startAt) : null;
+export function taskToItem(task: Task): AgendaItem {
   // A task with a start and a due on the same day is a block of time: it sits
   // in the calendar from its start and runs to its due. Placed by the due
   // alone, a workout set to 06:00–07:30 showed at 07:30, and moving its start
-  // changed nothing on screen. A start on another day keeps the due as before.
-  const block =
-    due && start && toDateStr(start) === toDateStr(due) && start.getTime() < due.getTime();
+  // changed nothing on screen. A start on another day keeps the due as its
+  // place and carries the start along, so the range can still be said.
   return {
-    id: t.id,
+    id: task.id,
     kind: 'task',
-    title: t.title,
-    date: due ? toDateStr(due) : '',
-    time: block ? toTimeStr(start!) : due ? toTimeStr(due) : '',
-    ...(block ? { endsAt: t.dueAt! } : {}),
-    dueTime: due ? toTimeStr(due) : '',
-    notes: t.notes ?? '',
-    isDone: t.isDone,
-    ...(taskPriority(t) ? { priority: taskPriority(t)! } : {}),
+    title: task.title,
+    ...taskSchedule(task.startAt, task.dueAt),
+    notes: task.notes ?? '',
+    isDone: task.isDone,
+    ...(taskPriority(task) ? { priority: taskPriority(task)! } : {}),
   };
+}
+
+/**
+ * What to print for when an item is: "10:00–11:30" for anything with both a
+ * start and an end (events and tasks alike), "until 18:00" for a task that only
+ * has a due, the start alone for an event with no length, and '' for an item
+ * with no time. The one place the lists, the day blocks and Home's cards agree.
+ */
+export function itemWhenLabel(item: AgendaItem): string {
+  return formatItemWhen(item, {
+    fmt: to12h,
+    until: (time) => t('range.until', { time }),
+    day: (d) =>
+      new Date(`${d}T00:00:00`).toLocaleDateString(locale(), { day: 'numeric', month: 'numeric' }),
+    isolate: ltr,
+  });
 }
 
 /** Drops soft-deleted rows, which sync endpoints deliberately return. */

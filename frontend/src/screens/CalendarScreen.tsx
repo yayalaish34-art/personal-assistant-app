@@ -37,11 +37,12 @@ import {
 } from '../components/motion';
 import { api } from '../lib/api';
 import { navigationUrls } from '../lib/places';
-import { askSeriesScope } from '../lib/seriesUi';
+import type { SeriesScope } from '../lib/series';
 import { layoutDay, visualMinutes } from '../lib/dayLayout';
 import { PriorityDot } from '../components/PriorityDot';
 import { TaskTick } from '../components/TaskTick';
 import { AddEntryButton } from '../components/AddEntryButton';
+import { ItemActionSheet } from '../components/ItemActionSheet';
 import { storage } from '../lib/storage';
 import {
   statusOf,
@@ -49,6 +50,7 @@ import {
   toDateStr,
   eventToItem,
   taskToItem,
+  itemWhenLabel,
   type AgendaItem,
 } from '../lib/tasks';
 import type { RootStackParamList } from '../navigation';
@@ -430,43 +432,46 @@ export default function CalendarScreen() {
     }
   };
 
-  const confirmDelete = (item: AgendaItem) => {
-    // A repeating event: which of them is the question, and the confirmation.
-    if (item.kind === 'event' && item.repeats) {
-      void askSeriesScope('delete').then(async (scope) => {
-        if (scope === 'cancel') return;
-        try {
-          await api.deleteEventScoped(item.id, scope);
-          load();
-        } catch (err) {
-          Alert.alert(t('common.error'), (err as Error).message);
-        }
-      });
-      return;
+  /** The item a long press opened the action sheet for. */
+  const [actionItem, setActionItem] = useState<AgendaItem | null>(null);
+
+  /**
+   * Deletes what the action sheet was opened for. The sheet is the question —
+   * it names the item, and for a repeating event asks which of them — so this
+   * just does it. `scope` is 'one' for anything that isn't a series.
+   */
+  const deleteItem = async (item: AgendaItem, scope: SeriesScope) => {
+    try {
+      if (item.kind === 'event' && item.repeats) {
+        await api.deleteEventScoped(item.id, scope);
+        load();
+        return;
+      }
+      // Tasks and events are separate resources with separate ids.
+      if (item.kind === 'task') await api.deleteTask(item.id);
+      else await api.deleteEvent(item.id);
+      // Take it out here rather than wait for the reload, so the layout
+      // animation is sure to land on this change: the entry fades and
+      // what was under it closes the gap. The reload then finds the list
+      // already as it should be.
+      animateLayout();
+      setItems((prev) => prev.filter((r) => !(r.kind === item.kind && r.id === item.id)));
+      load();
+    } catch (err) {
+      Alert.alert(t('common.error'), (err as Error).message);
     }
-    Alert.alert(t('common.deleteTitle'), t('common.deleteBody', { title: item.title }), [
-      { text: t('common.cancel'), style: 'cancel' },
-      {
-        text: t('common.delete'),
-        style: 'destructive',
-        onPress: async () => {
-          try {
-            // Tasks and events are separate resources with separate ids.
-            if (item.kind === 'task') await api.deleteTask(item.id);
-            else await api.deleteEvent(item.id);
-            // Take it out here rather than wait for the reload, so the layout
-            // animation is sure to land on this change: the entry fades and
-            // what was under it closes the gap. The reload then finds the list
-            // already as it should be.
-            animateLayout();
-            setItems((prev) => prev.filter((r) => !(r.kind === item.kind && r.id === item.id)));
-            load();
-          } catch (err) {
-            Alert.alert(t('common.error'), (err as Error).message);
-          }
-        },
-      },
-    ]);
+  };
+
+  /** The action sheet's heading line: the day, and the time or range if it has one. */
+  const sheetWhen = (item: AgendaItem) => {
+    const day = item.date
+      ? new Date(`${item.date}T00:00:00`).toLocaleDateString(locale(), {
+          weekday: 'short',
+          day: 'numeric',
+          month: 'long',
+        })
+      : '';
+    return [day, itemWhenLabel(item)].filter(Boolean).join(' · ');
   };
 
   const hours = useMemo(
@@ -714,7 +719,7 @@ export default function CalendarScreen() {
                   >
                     <Pressable
                       onPress={() => openItem(item)}
-                      onLongPress={() => confirmDelete(item)}
+                      onLongPress={() => setActionItem(item)}
                       style={({ pressed }) => [
                         styles.entry,
                         split && styles.entrySplit,
@@ -735,7 +740,7 @@ export default function CalendarScreen() {
                         </Text>
                         <View style={styles.entryTimeRow}>
                           <Text style={styles.entryTime} numberOfLines={1}>
-                            {ltr(to12h(item.time))}
+                            {itemWhenLabel(item)}
                           </Text>
                           {item.repeats ? (
                             <Repeat color={done ? colors.textMuted : aura.ink} size={12} strokeWidth={2.2} />
@@ -786,9 +791,9 @@ export default function CalendarScreen() {
                     weekday: 'short',
                     day: 'numeric',
                     month: 'short',
-                  })}${item.time ? ` · ${ltr(to12h(item.time))}` : ''}`}
+                  })}${item.time ? ` · ${itemWhenLabel(item)}` : ''}`}
                   onOpen={() => openItem(item)}
-                  onDelete={() => confirmDelete(item)}
+                  onDelete={() => setActionItem(item)}
                   onToggle={() => toggleTask(item)}
                 />
               </Entrance>
@@ -812,7 +817,7 @@ export default function CalendarScreen() {
                 <EntryRow
                   item={item}
                   onOpen={() => openItem(item)}
-                  onDelete={() => confirmDelete(item)}
+                  onDelete={() => setActionItem(item)}
                   onToggle={() => toggleTask(item)}
                 />
               </Entrance>
@@ -821,6 +826,23 @@ export default function CalendarScreen() {
         ) : null}
 
       </ScrollView>
+
+      {/* A long press on an entry: what it is, and edit, delete or neither. */}
+      <ItemActionSheet
+        item={
+          actionItem
+            ? {
+                title: actionItem.title,
+                kind: actionItem.kind,
+                when: sheetWhen(actionItem),
+                repeats: Boolean(actionItem.repeats),
+              }
+            : null
+        }
+        onClose={() => setActionItem(null)}
+        onEdit={() => actionItem && openItem(actionItem)}
+        onDelete={(scope) => actionItem && void deleteItem(actionItem, scope)}
+      />
     </Screen>
   );
 }

@@ -470,7 +470,6 @@ export const en = {
   'pending.owedToYou': 'Owed to you',
   'pending.youOwe': 'You owe',
   'pending.settleDebt': 'Settle debt',
-  'pending.asking': 'Asking now: change {{n}} of {{total}}',
   'voice.notConfigured':
     'I’m not set up on the server yet — my API key is missing or rejected. Once that’s fixed I’ll be right back.',
   'voice.drawing': 'Drawing…',
@@ -1010,4 +1009,17 @@ export const en = {
   'add.taskHint': 'Something to get done, with or without a date',
   'task.markDone': 'Mark as done',
   'task.markUndone': 'Mark as not done',
+
+  // Time ranges, the item action sheet, and typing a date or time
+  'range.until': 'until {{time}}',
+  'itemSheet.edit': 'Edit',
+  'itemSheet.event': 'Event',
+  'itemSheet.task': 'Task',
+  'itemSheet.repeats': 'Repeating event',
+  'itemSheet.back': 'Back',
+  'input.badTime': 'Not a valid time, e.g. 14:30',
+  'input.badDate': 'Not a valid date, e.g. 5.12',
+  'input.openPicker': 'Open picker',
+  'input.fixFirstTitle': 'Date or time not valid',
+  'input.fixFirstBody': 'Type a time like 14:30 and a date like 5.12, or pick from the calendar.',
 };

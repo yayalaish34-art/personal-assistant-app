@@ -61,7 +61,16 @@ import {
   priorityFacts,
 } from './errands.js';
 import { LISTS_RULES, reviewListVsEvent, withRelatedGroceries } from './listlinks.js';
-import { bestNamed, clauseAbout, plausiblyNamed, saidWhen } from './request-words.js';
+import {
+  clauseAbout,
+  clauseCount,
+  contentWords,
+  overlap,
+  plausiblyNamed,
+  saidClock,
+  saidWhen,
+  strongMatch,
+} from './request-words.js';
 import {
   CHECKLIST_ARG_SCHEMAS,
   CHECKLIST_RULES,
@@ -100,6 +109,22 @@ const CONFIRMED_TIGHT_HELP =
 
 const CONFIRMED_PAST_HELP =
   'Set true ONLY when you already told the user this time has already passed and they explicitly said to record it at that time anyway. Never set it on a first attempt.';
+
+/**
+ * What she is told whenever the entry the user named is not on the agenda.
+ * She was seen acting as if "the meeting with Ofaki" existed, and picking another
+ * meeting; this says what to say instead.
+ */
+const NOT_FOUND_INSTRUCTION =
+  'The entry the user named is NOT on the agenda. Say so plainly in one short sentence in Hebrew, with the name they used — "לא מצאתי פגישה עם אופקי". ' +
+  'Do NOT say it was found, cancelled, moved or changed, do NOT take another entry in its place, and do NOT make one up. Nothing was changed. ' +
+  'Only if they then ask what is on the agenda, read it from the agenda.';
+
+const CONFIRMED_TIME_HELP =
+  'Set true ONLY after you asked the user at what time the entry should be and they answered — said the hour, or said yes to "באותה שעה?" (the same time). Never set it on a first attempt: when the user did not say the hour, the server refuses the move and tells you to ask.';
+
+const CONFIRMED_TARGET_HELP =
+  'Set true ONLY after you asked the user WHICH entry (several fit that day) and they answered. Never set it on a first attempt.';
 
 const WHOLE_SERIES_HELP =
   'Only for an event marked "(repeats — one occurrence of a series)" in the agenda. By default a change or a deletion touches just that one occurrence. Set true ONLY when the user said it is for the whole series — "every Tuesday from now on", "cancel the whole thing", "stop the weekly workout": then it applies to that occurrence and all the later ones. Never set it for "this Tuesday", "next week\'s one" or "just this time".';
@@ -378,7 +403,7 @@ export const ACTION_TOOLS = [
     function: {
       name: 'update_task',
       description:
-        'Change an existing task. The id must come from the agenda you were given.',
+        'Change an existing task. The id must come from the agenda you were given, and be the task the user named — if no task on the agenda is what they named, say you did not find it; never take another one. When the user did not say the new time (or which task, with several that day), the server refuses and you ask first.',
       parameters: {
         type: 'object',
         properties: {
@@ -389,6 +414,8 @@ export const ACTION_TOOLS = [
           notes: { type: 'string' },
           confirmedClash: { type: 'boolean', description: CONFIRMED_CLASH_HELP },
           confirmedPast: { type: 'boolean', description: CONFIRMED_PAST_HELP },
+          confirmedTime: { type: 'boolean', description: CONFIRMED_TIME_HELP },
+          confirmedTarget: { type: 'boolean', description: CONFIRMED_TARGET_HELP },
         },
         required: ['id', 'matchTitle'],
       },
@@ -736,6 +763,25 @@ export const ACTION_TOOLS = [
           approve: { type: 'boolean', description: 'true for their yes, false for their no.' },
         },
         required: ['approve'],
+      },
+    },
+  },
+  {
+    type: 'function' as const,
+    function: {
+      name: 'drop_pending_changes',
+      description:
+        'Take changes OFF the waiting approval card because the user approved only part of it ("רק את הביטול", "בלי הקניות", "only the meeting"). Pass `items`: short descriptions, in the user\'s words, of the changes they did NOT want. The app unticks those rows; the rest still wait for their yes. Not for a plain yes (confirm_changes) or a plain no.',
+      parameters: {
+        type: 'object',
+        properties: {
+          items: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'What to leave out, e.g. ["הקניות"] or ["ארוחת שישי"]. One entry per thing left out.',
+          },
+        },
+        required: ['items'],
       },
     },
   },
@@ -1325,7 +1371,8 @@ export const ACTION_TOOLS = [
     type: 'function' as const,
     function: {
       name: 'update_event',
-      description: 'Move or rename an event. The id must come from the agenda you were given.',
+      description:
+        'Move or rename an event. The id must come from the agenda you were given, and be the event the user named — if nothing on the agenda is what they named, say you did not find it; never take another one. Moving needs the new HOUR from the user ("to Friday" alone is not an hour: ask "באיזו שעה?" or "באותה שעה, עשר?" first), and which event when several fit that day; the server refuses a move otherwise and you ask.',
       parameters: {
         type: 'object',
         properties: {
@@ -1339,6 +1386,8 @@ export const ACTION_TOOLS = [
           wholeSeries: { type: 'boolean', description: WHOLE_SERIES_HELP },
           confirmedTight: { type: 'boolean', description: CONFIRMED_TIGHT_HELP },
           confirmedPast: { type: 'boolean', description: CONFIRMED_PAST_HELP },
+          confirmedTime: { type: 'boolean', description: CONFIRMED_TIME_HELP },
+          confirmedTarget: { type: 'boolean', description: CONFIRMED_TARGET_HELP },
         },
         required: ['id', 'matchTitle'],
       },
@@ -1389,6 +1438,8 @@ const ARG_SCHEMAS = {
     notes: z.string().optional(),
     confirmedClash: z.boolean().optional(),
     confirmedPast: z.boolean().optional(),
+    confirmedTime: z.boolean().optional(),
+    confirmedTarget: z.boolean().optional(),
   }),
   complete_task: z.object({ id: z.string().min(1), matchTitle: z.string().min(1) }),
   delete_task: z.object({ id: z.string().min(1), matchTitle: z.string().min(1) }),
@@ -1488,6 +1539,7 @@ const ARG_SCHEMAS = {
     title: z.string().max(200).optional(),
   }),
   confirm_changes: z.object({ approve: z.boolean() }),
+  drop_pending_changes: z.object({ items: z.array(z.string().min(1).max(200)).min(1).max(20) }),
   present_confirmation: z.object({
     title: z.string().min(1).max(200),
     fields: z
@@ -1690,6 +1742,8 @@ const ARG_SCHEMAS = {
     wholeSeries: z.boolean().optional(),
     confirmedTight: z.boolean().optional(),
     confirmedPast: z.boolean().optional(),
+    confirmedTime: z.boolean().optional(),
+    confirmedTarget: z.boolean().optional(),
   }),
   delete_event: z.object({
     id: z.string().min(1),
@@ -2523,6 +2577,22 @@ export function buildSystemPrompt(input: {
     '  prepared, each with its time — "רופא שיניים בשלישי בעשר, חלב וביצים',
     '  לקניות, תזכורת להתקשר לדנה, והפגישה עוברת לשישי" — then ask them to',
     '  approve. Never just "prepared, approve on screen".',
+    '- A yes approves EVERYTHING on the card and a no cancels it, so when the card',
+    '  holds more than one change your ONE question must name EVERY change on it,',
+    '  removals and cancellations said plainly, ending "לאשר הכל?" — "לבטל את ארוחת',
+    '  שישי ולהסיר יין ועוגה מהקניות? לאשר הכל?". Never ask about only some of them.',
+    '  If they approve only part ("רק את הביטול", "בלי הקניות"), call',
+    '  drop_pending_changes with what they did NOT want, then ask again about what',
+    '  is left. Never go through the changes one by one unless they ask.',
+    '- Moving an entry ("move Thursday\'s meeting to Friday"): you need the user\'s',
+    '  own words for WHICH entry (if several fall on that day, ask which) and for',
+    '  the HOUR on the new day — "to Friday" is not an hour. Ask first: "באיזו שעה',
+    '  ביום שישי?" or "באותה שעה, עשר?". The server refuses a move otherwise.',
+    '- NEVER claim an entry exists, was found, or was changed unless a tool result',
+    '  returned it. If the entry the user named is not on the agenda ("cancel the',
+    '  meeting with Ofaki" and there is none), say plainly "לא מצאתי פגישה עם אופקי"',
+    '  — do not pick another entry, do not pretend, do not say it was cancelled.',
+    '  Delete and change only what exists.',
     '- If a request is missing a time you cannot reasonably guess, ask one short question.',
     '- After acting, say what you did in one sentence.',
     '- For anything about their schedule, answer from the agenda below. Asked',
@@ -2956,6 +3026,8 @@ export async function executeToolCall(
       // Settled on the phone, which holds the card; here only so a server-run
       // turn has an answer for it.
       return answered(JSON.stringify({ ok: true, note: 'Handled by the app.' }));
+    case 'drop_pending_changes':
+      return answered(JSON.stringify({ ok: true, note: 'Handled by the app.' }));
     case 'plan_recurring_goal':
       return answered(await answerPlanRecurringGoal(args, input, actions));
     case 'cluster_errands':
@@ -2995,8 +3067,10 @@ export async function executeToolCall(
   // A delete has to be of something the user named, and a task has to be at a
   // time the user gave — both checked against their own words.
   const said = input.request ?? (input.text || undefined);
-  const unnamed = outcome.action ? reviewDeleteTarget(outcome.action, input.snapshot, said) : null;
+  const unnamed = outcome.action ? reviewTarget(outcome.action, input.snapshot, said) : null;
   if (unnamed) return answered(unnamed);
+  const unmoved = outcome.action ? reviewMove(outcome.action, input.snapshot, said, input.timezone, input.language) : null;
+  if (unmoved) return answered(unmoved);
   const unasked = outcome.action ? reviewUnaskedTime(outcome.action, said) : null;
   if (unasked) return answered(unasked);
 
@@ -6007,37 +6081,148 @@ function clockIn(zone: string, ms: number): string {
 const PAST_GRACE_MINUTES = 5;
 
 /**
- * Stops a delete from landing on an entry the user did not name.
+ * Stops a delete, a move or an update from landing on an entry the user did not name.
  *
  * The id and matchTitle only have to agree with EACH OTHER (collectAction), so a
  * model that picks the wrong row and copies its title passes. "Cancel Friday's
- * dinner" deleted an entry called "תקלה" that way. Here the row's title is held
- * against the user's own words: at least one word of it has to be in what they
- * said. A bare "yes" or "the second one" names nothing and is let through.
+ * dinner" deleted an entry called "תקלה" that way, and "cancel the meeting with
+ * Ofaki" was answered as if there were such a meeting. Here the row's title is
+ * held against the user's own words: at least one word of it has to be in what
+ * they said. A bare "yes" or "the second one" names nothing and is let through.
+ *
+ * Deleting is checked against the whole request. A move or an update is checked
+ * only when the request is a single clause (in a long request the entry may be
+ * named in another clause, and "Thursday's meeting" is no name) and when the
+ * title is not what is changing.
+ *
+ * The answer is NOT FOUND, said plainly. A closest entry is offered, as a
+ * question, only when it is a strong match: every distinctive word the user
+ * said is in its name, and no other entry matches as well — a shared generic
+ * word ("lunch") is not a match.
  */
-function reviewDeleteTarget(action: VoiceAction, snapshot: Snapshot, request: string | undefined): string | null {
-  if (action.tool !== 'delete_task' && action.tool !== 'delete_event') return null;
+function reviewTarget(action: VoiceAction, snapshot: Snapshot, request: string | undefined): string | null {
+  const tool = action.tool;
+  const deleting = tool === 'delete_task' || tool === 'delete_event';
+  const changing = tool === 'update_task' || tool === 'update_event' || tool === 'complete_task';
+  if (!deleting && !changing) return null;
   if (!request?.trim()) return null;
+  // After she asked which / what time, the user's answer ("the first", "at ten") names nothing.
+  const answered = action.arguments.confirmedTarget === true || action.arguments.confirmedTime === true;
+  if (changing && (answered || clauseCount(request) > 1 || typeof action.arguments.title === 'string')) return null;
   const id = typeof action.arguments.id === 'string' ? action.arguments.id : '';
+  const onTasks = tool.endsWith('_task');
   // Someone may name a meeting by its place ("the one in Haifa"), so that counts as its name.
-  const rows =
-    action.tool === 'delete_task'
-      ? snapshot.tasks.map((r) => ({ id: r.id, title: r.title, named: `${r.title} ${r.locationHint ?? ''}` }))
-      : snapshot.events.map((r) => ({ id: r.id, title: r.title, named: `${r.title} ${r.location ?? ''}` }));
+  const rows = onTasks
+    ? snapshot.tasks.map((r) => ({ id: r.id, title: r.title, named: `${r.title} ${r.locationHint ?? ''}` }))
+    : snapshot.events.map((r) => ({ id: r.id, title: r.title, named: `${r.title} ${r.location ?? ''}` }));
   const target = rows.find((r) => r.id === id);
   if (!target || plausiblyNamed(request, target.named)) return null;
 
-  const closest = bestNamed(request, rows.filter((r) => r.id !== id).map((r) => ({ id: r.id, title: r.named })));
+  const closest = strongMatch(request, rows.filter((r) => r.id !== id).map((r) => ({ id: r.id, title: r.named })));
   const better = closest ? rows.find((r) => r.id === closest.id) : undefined;
-  const kind = action.tool === 'delete_task' ? 'tasks' : 'events';
+  const verb = deleting ? 'deleted' : 'changed';
+  const kindWord = onTasks ? 'משימה' : 'פגישה';
   return JSON.stringify({
     ok: false,
-    error: `Not deleted: "${target.title}" is not what the user named — none of its words are in what they said. Nothing was changed.`,
+    found: false,
+    error: `Not ${verb}: "${target.title}" is not what the user named — none of its words are in what they said. Nothing was changed.`,
     ...(better ? { didYouMean: { id: better.id, title: better.title } } : {}),
     instruction: better
-      ? `Ask the user in one short sentence whether they meant "${better.title}". Delete nothing until they say yes; then call the delete tool for that id.`
-      : `Nothing on the agenda has the name the user said. Tell them so in one short sentence and call present_delete_picker with kind "${kind}" so they pick the right one on screen. Never delete the closest entry.`,
+      ? `Say in one short sentence that you did not find what they named, and ask whether they meant "${better.title}". Change nothing until they say yes; then call the tool for that id.`
+      : `${NOT_FOUND_INSTRUCTION} (Here: "לא מצאתי ${kindWord} ..." with the name the user said.) Do NOT call present_delete_picker or any other tool for this unless they ask to see the list.`,
   });
+}
+
+/**
+ * A move needs the user's own words for WHICH entry and for the HOUR.
+ *
+ * "Move the Thursday meeting to Friday" was done at once — on whichever meeting
+ * she picked, at whatever hour she chose. So an update that changes when an
+ * entry is, with a request that never says an hour, is not prepared: she asks
+ * ("באיזו שעה? או באותה שעה, עשר?"). And when several entries fall on that day
+ * and the user named none of them, she asks which. After the user answers she
+ * calls again with confirmedTarget / confirmedTime. A request-less call (an
+ * older build) is not checked.
+ */
+function reviewMove(
+  action: VoiceAction,
+  snapshot: Snapshot,
+  request: string | undefined,
+  zone: string,
+  language: string,
+): string | null {
+  const tool = action.tool;
+  if (tool !== 'update_event' && tool !== 'update_task') return null;
+  if (!request?.trim()) return null;
+  const a = action.arguments;
+  const id = typeof a.id === 'string' ? a.id : '';
+  const onTasks = tool === 'update_task';
+
+  type Row = { id: string; title: string; named: string; when: string | null; end?: string | null };
+  const rows: Row[] = onTasks
+    ? snapshot.tasks
+        .filter((r) => !r.isDone)
+        .map((r) => ({ id: r.id, title: r.title, named: `${r.title} ${r.locationHint ?? ''}`, when: r.dueAt ?? null }))
+    : snapshot.events.map((r) => ({
+        id: r.id,
+        title: r.title,
+        named: `${r.title} ${r.location ?? ''}`,
+        when: r.startsAt,
+        end: r.endsAt ?? null,
+      }));
+  const row = rows.find((r) => r.id === id);
+  if (!row) return null;
+
+  const differs = (next: unknown, old: string | null | undefined) =>
+    typeof next === 'string' && Date.parse(next) !== (old ? Date.parse(old) : Number.NaN);
+  const moves = onTasks ? differs(a.dueAt, row.when) : differs(a.startsAt, row.when) || differs(a.endsAt, row.end);
+  if (!moves) return null;
+
+  const spokenOf = (iso: string) => spokenField(language, zone, iso);
+  const kindWord = onTasks ? 'tasks' : 'events';
+
+  // 1. Which one, when the user named none of several that day.
+  if (a.confirmedTarget !== true && row.when) {
+    const day = dayOf(row.when, zone);
+    const sameDay = rows.filter((r) => r.id !== id && r.when && dayOf(r.when, zone) === day);
+    if (sameDay.length > 0 && overlap(contentWords(request), contentWords(row.named)) === 0) {
+      const options = [row, ...sameDay].map((r) => ({
+        id: r.id,
+        title: r.title,
+        ...(r.when ? { startsAt: r.when, ...spokenOf(r.when) } : {}),
+      }));
+      return JSON.stringify({
+        ok: false,
+        needsAnswer: true,
+        error: `Not moved: the user did not say which of ${options.length} ${kindWord} on that day they mean.`,
+        options,
+        instruction:
+          'Do NOT pick one. Ask ONE short question naming them with their times ("את של עשר או של ארבע?" — in Hebrew say each `spoken` time). ' +
+          'When they answer, call the tool again with that id and confirmedTarget: true. Nothing was changed.',
+      });
+    }
+  }
+
+  // 2. The hour, when the user gave only a day (or nothing).
+  if (a.confirmedTime !== true) {
+    const clause = clauseAbout(request, row.title);
+    // A bare "yes" is the answer to her own "באותה שעה, עשר?" — the user confirmed it.
+    const bareYes = request.trim().split(/\s+/).length <= 4 && /^\s*(כן|בטח|סבבה|יאללה|אוקיי|אוקי|נכון|בסדר|yes|yeah|ok|okay|sure)(?=[\s.,!?]|$)/i.test(request);
+    if (!bareYes && !saidClock(clause) && !saidClock(request)) {
+      const was = row.when && !Number.isNaN(Date.parse(row.when)) ? spokenOf(row.when).spoken : undefined;
+      return JSON.stringify({
+        ok: false,
+        needsAnswer: true,
+        error: `Not moved: the user did not say at what time "${row.title}" should be. You may not choose an hour for them.`,
+        ...(was ? { currentTimeSpoken: was } : {}),
+        instruction:
+          'Do NOT pick an hour. Ask ONE short question in Hebrew: at what time on the new day — or offer to keep the same time' +
+          (was ? ` ("באותה שעה, ${was}?")` : '') +
+          '. When they answer (an hour, or yes to the same time), call the tool again with that time and confirmedTime: true. Nothing was changed.',
+      });
+    }
+  }
+  return null;
 }
 
 /**
@@ -6497,7 +6682,9 @@ export function collectAction(
         action: null,
         result: JSON.stringify({
           ok: false,
-          error: 'No entry with that id. Use an id from the agenda, or ask the user which one.',
+          found: false,
+          error: 'No entry with that id. Nothing was changed.',
+          instruction: NOT_FOUND_INSTRUCTION,
         }),
       };
     }
@@ -6513,7 +6700,9 @@ export function collectAction(
         action: null,
         result: JSON.stringify({
           ok: false,
-          error: `Entry ${id} is titled "${row.title}", not "${matchTitle}". If nothing in the agenda is what the user meant, tell them so instead of picking the closest one.`,
+          found: false,
+          error: `Entry ${id} is titled "${row.title}", not "${matchTitle}". Nothing was changed.`,
+          instruction: NOT_FOUND_INSTRUCTION,
         }),
       };
     }

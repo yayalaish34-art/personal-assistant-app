@@ -22,6 +22,9 @@ const STOP = new Set(
     'כן', 'לא', 'סבבה', 'אוקיי', 'בסדר', 'בטח', 'תודה', 'בבקשה', 'אשר', 'מאשר', 'מאשרת', 'אני', 'אתה', 'את', 'נו',
     'הראשון', 'הראשונה', 'השני', 'השנייה', 'השניה', 'השלישי', 'השלישית', 'האחרון', 'האחרונה', 'ההוא', 'שם', 'פה',
     'על', 'עם', 'מ', 'ל', 'ב', 'ה', 'ו', 'אם', 'או', 'אז', 'רק', 'כל', 'את', 'מה', 'איזה', 'איזו', 'ש',
+    // hours, parts of the day and answers about them: not what an entry is called
+    'אחת', 'שתיים', 'שתים', 'שלוש', 'ארבע', 'חמש', 'שש', 'שבע', 'שמונה', 'תשע', 'עשר', 'עשרה', 'חצי', 'רבע', 'חצות',
+    'צהריים', 'צהרים', 'בוקר', 'ערב', 'לילה', 'שעה', 'שעות', 'זמן', 'משנה', 'לא', 'מתי', 'ביום',
     // generic nouns for an entry
     'פגישה', 'פגישת', 'אירוע', 'משימה', 'תזכורת', 'תור', 'יומן', 'רשימה', 'ביומן', 'מהיומן', 'מהרשימה', 'ברשימה',
     // when
@@ -44,6 +47,22 @@ function stem(word: string): string {
   return w;
 }
 
+/**
+ * A stop word, with or without the letters Hebrew glues on the front. Each prefix
+ * is peeled one at a time: "לשישי" is "שישי" with an ל, but `stem` would go on
+ * and take the ש off as well.
+ */
+function isStopWord(w: string): boolean {
+  if (STOP.has(w) || STOP.has(stem(w))) return true;
+  if (!HEBREW.test(w)) return false;
+  let rest = w;
+  for (let i = 0; i < 2 && rest.length > 3 && /^[הבלומשכ]/.test(rest); i++) {
+    rest = rest.slice(1);
+    if (STOP.has(rest)) return true;
+  }
+  return false;
+}
+
 function words(text: string): string[] {
   return text.match(LETTERS) ?? [];
 }
@@ -57,7 +76,7 @@ export function contentWords(text: string): string[] {
   for (const raw of words(text)) {
     const w = raw.toLocaleLowerCase();
     if (COMMAND.test(w)) continue;
-    if (STOP.has(w) || STOP.has(stem(w))) continue;
+    if (isStopWord(w)) continue;
     const s = stem(w);
     if (s.length < 2 || /^\d+$/.test(s)) continue;
     out.push(s);
@@ -163,4 +182,70 @@ export function clauseAbout(request: string, title: string): string {
     }
   }
   return score > 0 ? best : request;
+}
+
+// ─── Which entry, and which hour ────────────────────────────────────────────
+
+/**
+ * The one row the user's words point at, or null.
+ *
+ * Strong on purpose: EVERY content word of the request has to be in the row's
+ * name (or place), and no other row may match as well. "Cancel the meeting with
+ * Ofaki" shares nothing with "Meeting with Dana", and "business lunch with
+ * Ofaki" must not turn into "lunch with the team" because both say "lunch" —
+ * a generic word shared is not a match. When this returns null she says she did
+ * not find it; she does not guess.
+ */
+export function strongMatch<T extends { title: string }>(request: string, rows: T[]): T | null {
+  const said = contentWords(request);
+  if (said.length === 0) return null;
+  const hits = rows.filter((r) => {
+    const own = contentWords(r.title);
+    return said.every((s) => own.some((o) => sameWord(s, o)));
+  });
+  return hits.length === 1 ? hits[0]! : null;
+}
+
+/** How many clauses a request has (a comma, a full stop or a Hebrew command starts one). */
+export function clauseCount(request: string): number {
+  let n = 1;
+  let started = false;
+  for (const t of request.split(/\s+/).filter(Boolean)) {
+    const bare = t.replace(/[^\p{L}\p{N}]/gu, '');
+    if (COMMAND.test(bare) && started) n++;
+    started = true;
+    if (/[,.;!?،]$/.test(t)) {
+      n++;
+      started = false;
+    }
+  }
+  return n;
+}
+
+const HOUR_WORDS =
+  '(?:אחת|שתיים|שתים|שלוש|ארבע|חמש|שש|שבע|שמונה|תשע|עשר|עשרה|אחת עשרה|שתים עשרה|שתיים עשרה)';
+const NOT_AFTER = '(?<![א-ת])';
+const NOT_BEFORE = '(?![א-ת])';
+const SPACE = '\\s+';
+const hebrewClock = new RegExp(
+  [
+    `${NOT_AFTER}[בלמ]${HOUR_WORDS}${NOT_BEFORE}`,
+    `${NOT_AFTER}(?:אחרי|עד|שעה|בשעה|לקראת)${SPACE}${HOUR_WORDS}${NOT_BEFORE}`,
+    `${NOT_AFTER}[בלמ]?חצות${NOT_BEFORE}`,
+    `${NOT_AFTER}(?:באותה|אותה)${SPACE}שעה`,
+    `${NOT_AFTER}באותו${SPACE}זמן`,
+    `${NOT_AFTER}[בלמ]?(?:חצי|רבע)${SPACE}(?:ל|ב|אחרי)`,
+  ].join('|'),
+  'u',
+);
+const englishClock =
+  /\b(?:\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?|o'clock)|noon|midnight|same time|at (?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve))\b/i;
+
+/**
+ * Did these words give an HOUR, not only a day? "To Friday" is a day;
+ * "to Friday at ten", "אותה שעה" (the same time) and "בשתיים" are hours.
+ * A part of the day ("בבוקר", "in the evening") is not an hour either.
+ */
+export function saidClock(text: string): boolean {
+  return /\d/.test(text) || hebrewClock.test(text) || englishClock.test(text);
 }

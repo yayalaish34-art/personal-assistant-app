@@ -61,10 +61,17 @@ const NO =
 const AGREE =
   /(^|[\s.,!?])[ושה]?(כן|בטח|בסדר|נכון|סגור|יאללה|אוקיי|אוקי|סבבה|מאשר|מאשרת|מאשרים|מאושר|אשר|אשרי|תאשר|תאשרי|אישור|שמור|שמרי|תשמור|תשמרי|קדימה|בדיוק|מעולה|מצוין|טוב|לגמרי|ברור|תעשי|תעשה|בצע|בצעי|תבצעי|yes|yeah|yep|sure|ok|okay|approve|approved|confirm|go ahead|do it|save)(?=$|[\s.,!?])/i;
 
-/** Agreement in what was said, and no "no" anywhere in it. */
+/**
+ * "Only the cancellation", "without the groceries": agreement for part of what
+ * was asked. It is neither a yes to all of it nor a no, so it approves nothing;
+ * she takes the other rows off the card (drop_pending_changes) and asks again.
+ */
+const PARTIAL = /(^|[\s.,!?])(רק|בלי|חוץ|פרט|except|only|without|apart|besides|just)(?=$|[\s.,!?])/i;
+
+/** Agreement in what was said, no "no" anywhere in it, and not a yes to only part. */
 export function isClearYes(words: string): boolean {
   const w = words.trim();
-  return AGREE.test(w) && !NO.test(w);
+  return AGREE.test(w) && !NO.test(w) && !PARTIAL.test(w);
 }
 
 /** A refusal with no agreement mixed in: "לא", "עזבי", "בטלי". */

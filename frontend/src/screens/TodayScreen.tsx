@@ -46,10 +46,19 @@ import { Screen, GreetingHeader, SweepText } from '../components/ui';
 import { PriorityDot } from '../components/PriorityDot';
 import { TaskTick } from '../components/TaskTick';
 import { AddEntryButton } from '../components/AddEntryButton';
+import { ItemActionSheet } from '../components/ItemActionSheet';
 import { Entrance, Pressable, PopIn, CountUp, animateLayout } from '../components/motion';
 import { api } from '../lib/api';
 import { storage } from '../lib/storage';
-import { statusOf, to12h, toDateStr, eventToItem, taskToItem, type AgendaItem } from '../lib/tasks';
+import {
+  statusOf,
+  toDateStr,
+  eventToItem,
+  taskToItem,
+  itemWhenLabel,
+  type AgendaItem,
+} from '../lib/tasks';
+import type { SeriesScope } from '../lib/series';
 import type { RootStackParamList } from '../navigation';
 import { colors, spacing, font, AURA, AURA_CYCLE, IRIDESCENT, NIGHT, themed } from '../theme';
 import { t, locale, alignStart, isRTL, ltr } from '../lib/i18n';
@@ -704,6 +713,7 @@ function SuggestedCard({
   when,
   overdue = false,
   onOpen,
+  onLongPress,
   onToggle,
 }: {
   item: AgendaItem;
@@ -712,6 +722,8 @@ function SuggestedCard({
   /** A task whose time today has passed and that is still not done. */
   overdue?: boolean;
   onOpen: () => void;
+  /** Held on the card: the action sheet. */
+  onLongPress?: () => void;
   /** Ticks or unticks a task. Events have no tick. */
   onToggle: () => void;
 }) {
@@ -726,6 +738,7 @@ function SuggestedCard({
   return (
     <Pressable
       onPress={onOpen}
+      onLongPress={onLongPress}
       style={styles.card}
       accessibilityRole="button"
       accessibilityLabel={`${item.title}${said ? `, ${said}` : ''}${done ? `, ${t('today.status.done')}` : ''}`}
@@ -998,6 +1011,36 @@ export default function TodayScreen() {
   const openItem = (item: AgendaItem) =>
     navigation.navigate('EntryForm', { kind: item.kind, id: item.id });
 
+  /** The card a long press opened the action sheet for. */
+  const [actionItem, setActionItem] = useState<AgendaItem | null>(null);
+
+  /**
+   * Deletes what the action sheet was opened for. The sheet is the question
+   * (and, for a repeating event, which of them), so this just does it.
+   */
+  const deleteItem = async (item: AgendaItem, scope: SeriesScope) => {
+    try {
+      if (item.kind === 'event' && item.repeats) await api.deleteEventScoped(item.id, scope);
+      else if (item.kind === 'task') await api.deleteTask(item.id);
+      else await api.deleteEvent(item.id);
+      animateLayout();
+      await refresh();
+    } catch (err) {
+      Alert.alert(t('common.error'), (err as Error).message);
+    }
+  };
+
+  const sheetWhen = (item: AgendaItem) => {
+    const day = item.date
+      ? new Date(`${item.date}T00:00:00`).toLocaleDateString(locale(), {
+          weekday: 'short',
+          day: 'numeric',
+          month: 'long',
+        })
+      : '';
+    return [day, itemWhenLabel(item)].filter(Boolean).join(' · ');
+  };
+
   const endMeeting = async () => {
     if (!current || current.kind !== 'event') return;
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -1140,9 +1183,10 @@ export default function TodayScreen() {
                 <SuggestedCard
                   item={item}
                   tone={AURA_CYCLE[index % AURA_CYCLE.length]}
-                  when={item.time ? ltr(to12h(item.time)) : t('tasks.noDue')}
+                  when={itemWhenLabel(item) || t('tasks.noDue')}
                   overdue={overdue}
                   onOpen={() => openItem(item)}
+                  onLongPress={() => setActionItem(item)}
                   onToggle={() => toggleTask(item)}
                 />
               </Entrance>
@@ -1231,7 +1275,7 @@ export default function TodayScreen() {
                 style={styles.sheetRow}
                 accessibilityRole="button"
               >
-                <Text style={styles.sheetRowTime}>{ltr(to12h(item.time))}</Text>
+                <Text style={styles.sheetRowTime}>{itemWhenLabel(item)}</Text>
                 <Text style={[styles.sheetRowTitle, start]} numberOfLines={1}>
                   {item.title}
                 </Text>
@@ -1241,6 +1285,23 @@ export default function TodayScreen() {
           ))
         )}
       </Sheet>
+
+      {/* A long press on a card: what it is, and edit, delete or neither. */}
+      <ItemActionSheet
+        item={
+          actionItem
+            ? {
+                title: actionItem.title,
+                kind: actionItem.kind,
+                when: sheetWhen(actionItem),
+                repeats: Boolean(actionItem.repeats),
+              }
+            : null
+        }
+        onClose={() => setActionItem(null)}
+        onEdit={() => actionItem && openItem(actionItem)}
+        onDelete={(scope) => actionItem && void deleteItem(actionItem, scope)}
+      />
     </Screen>
   );
 }

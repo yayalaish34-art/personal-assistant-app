@@ -459,7 +459,6 @@ export const he: Dict = {
   'pending.owedToYou': 'חייבים לך',
   'pending.youOwe': 'אתה חייב',
   'pending.settleDebt': 'סגירת חוב',
-  'pending.asking': 'שואלים עכשיו: שינוי {{n}} מתוך {{total}}',
   'voice.notConfigured':
     'עוד לא הוגדרתי בשרת — מפתח ה-API חסר או נדחה. ברגע שזה יסודר אני חוזרת.',
   'voice.drawing': 'מציירת…',
@@ -997,4 +996,17 @@ export const he: Dict = {
   'add.taskHint': 'משהו לעשות, עם תאריך או בלי',
   'task.markDone': 'סמן כבוצעה',
   'task.markUndone': 'החזר לפתוחה',
+
+  // טווח שעות, גיליון פעולות על פריט, והקלדת תאריך ושעה
+  'range.until': 'עד {{time}}',
+  'itemSheet.edit': 'ערוך',
+  'itemSheet.event': 'אירוע',
+  'itemSheet.task': 'משימה',
+  'itemSheet.repeats': 'אירוע חוזר',
+  'itemSheet.back': 'חזרה',
+  'input.badTime': 'שעה לא תקינה, למשל 14:30',
+  'input.badDate': 'תאריך לא תקין, למשל 5.12',
+  'input.openPicker': 'פתח בורר',
+  'input.fixFirstTitle': 'תאריך או שעה לא תקינים',
+  'input.fixFirstBody': 'אפשר להקליד שעה כמו 14:30 ותאריך כמו 5.12, או לבחור מהלוח.',
 };

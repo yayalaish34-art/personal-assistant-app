@@ -9,7 +9,7 @@
 // No React Native imports: the backend's tests import this file directly.
 // Words come in as a function so the screen can pass its translations.
 
-import { DESTRUCTIVE_TOOLS, isClearNo, isClearYes } from './deleteGuard';
+import { DESTRUCTIVE_TOOLS } from './deleteGuard';
 import { describeReminderSet } from './prep';
 import { describeRecurrence, readRecurrence } from './series';
 
@@ -505,155 +505,101 @@ export function describeChanges(
 export const actionsOf = (items: PendingItem[]): PendingAction[] =>
   items.flatMap((i) => i.actions ?? [i.action]);
 
-// ── One change at a time ────────────────────────────────────────────────────
-//
-// A spoken "yes" to a card that holds several unrelated changes used to
-// approve all of them: she asked about the dinner, the user said yes, and the
-// groceries went with it. So when a card holds more than one distinct change
-// (a row is one change: a whole series, one set of work blocks or one project
-// is a single row), a spoken answer never approves the card. The app walks the
-// rows instead — marks one, has her ask about exactly that one, takes the yes
-// or no for that one alone, and moves on. This is the pure part of that walk;
-// useVoiceSession drives it.
-
-/** A row that takes something away: asked about on its own, and said so. */
-export const isDestructiveItem = (item: PendingItem): boolean =>
-  (item.actions ?? [item.action]).some((a) => DESTRUCTIVE_TOOLS.has(a.tool));
-
-export interface ApprovalStep {
-  /** The row's key. */
-  key: string;
-  destructive: boolean;
-}
-
-export interface ApprovalWalk {
-  /** The rows to ask about, in the order they are asked. */
-  order: ApprovalStep[];
-  /** The one being asked now. */
-  index: number;
-}
-
-export type StepAnswer = 'yes' | 'no' | 'unclear';
-
-/**
- * What a spoken answer to ONE question says. Any agreement is a yes ("כן",
- * "סבבה", "יאללה", "מאשר"…); a refusal with no agreement is a no; a mix
- * ("yes, but not that one") or anything else is unclear and decides nothing.
- */
-export function readStepAnswer(words: string): StepAnswer {
-  if (isClearYes(words)) return 'yes';
-  if (isClearNo(words)) return 'no';
-  return 'unclear';
-}
-
-/**
- * The order the ticked rows are asked in: the ones that only add or change
- * first, then the ones that remove — each destructive row on its own, after,
- * so a "yes" to "add the wine" can never be taken for "remove the wine". The
- * original order is kept within each kind.
- */
-function stepsFor(items: PendingItem[], selected: string[]): ApprovalStep[] {
-  const steps = items
-    .filter((i) => selected.includes(i.key))
-    .map((i) => ({ key: i.key, destructive: isDestructiveItem(i) }));
-  return [...steps.filter((s) => !s.destructive), ...steps.filter((s) => s.destructive)];
-}
-
-/**
- * The walk for a card, or null when it holds no more than one distinct change
- * (then a spoken yes or no works on the card as it always did).
- */
-export function planApprovalWalk(items: PendingItem[], selected: string[]): ApprovalWalk | null {
-  const order = stepsFor(items, selected);
-  return order.length > 1 ? { order, index: 0 } : null;
-}
-
-/** The row being asked about, if the walk is not past its end. */
-export const walkCurrent = (walk: ApprovalWalk): ApprovalStep | undefined => walk.order[walk.index];
-
-/** Moves to the first step at or after `from` whose row is still ticked. */
-function nextTicked(walk: ApprovalWalk, from: number, selected: string[]): ApprovalWalk {
-  let i = from;
-  while (i < walk.order.length && !selected.includes(walk.order[i]!.key)) i++;
-  return { ...walk, index: i };
-}
-
-export interface WalkStep {
-  walk: ApprovalWalk;
-  /** The rows ticked after this answer: a no unticks the row it was about. */
-  selected: string[];
-  /** Nothing is left to ask: apply `selected`. */
-  finished: boolean;
-}
-
-/**
- * Takes one answer. A yes leaves the row ticked, a no unticks it; anything
- * unclear changes nothing and the same row stays the one being asked. Rows
- * the user unticked on screen in the meantime are not asked about.
- */
-export function answerStep(walk: ApprovalWalk, answer: StepAnswer, selected: string[]): WalkStep {
-  const here = nextTicked(walk, walk.index, selected);
-  const current = walkCurrent(here);
-  if (!current) return { walk: here, selected, finished: true };
-  if (answer === 'unclear') return { walk: here, selected, finished: false };
-  const after = answer === 'no' ? selected.filter((k) => k !== current.key) : selected;
-  const next = nextTicked(here, here.index + 1, after);
-  return { walk: next, selected: after, finished: walkCurrent(next) === undefined };
-}
-
-/**
- * Rows added to the card while it is being walked are asked after the ones
- * already answered; still-unasked rows are re-ordered with them so removals
- * stay last.
- */
-export function extendWalk(walk: ApprovalWalk, added: PendingItem[]): ApprovalWalk {
-  const asked = walk.order.slice(0, walk.index);
-  const rest = [
-    ...walk.order.slice(walk.index),
-    ...added.map((i) => ({ key: i.key, destructive: isDestructiveItem(i) })),
-  ];
-  return {
-    order: [...asked, ...rest.filter((s) => !s.destructive), ...rest.filter((s) => s.destructive)],
-    index: walk.index,
-  };
-}
-
-/** A row as one line, for the card's accessibility label and for what she is told. */
+/** A row as one line, for what she is told and for what was saved. */
 export const itemLabel = (i: PendingItem): string =>
   `${i.verb}: ${i.title}${i.detail ? ` (${i.detail})` : ''}`;
 
+// ── A spoken answer to a card with several changes ──────────────────────────
+//
+// A yes approves the whole card, a no cancels it. What keeps that safe is the
+// question: with more than one change on the card she must name EVERY one in
+// her one sentence (see heldResult), so the user knows what a yes covers. A
+// partial answer ("רק את הביטול", "בלי הקניות") is not a yes or a no; she
+// drops the rows the user left out with drop_pending_changes, which comes
+// here, and asks again about what is left.
+
+/** A row that takes something away. */
+export const isDestructiveItem = (item: PendingItem): boolean =>
+  (item.actions ?? [item.action]).some((a) => DESTRUCTIVE_TOOLS.has(a.tool));
+
+/** Words that point at the rows that take something away. */
+// Stemmed like what the user says, so "הביטול" and "ביטול" are one word.
+const REMOVAL_WORDS = new Set([
+  'ביטול', 'בטל', 'בטלי', 'מחיקה', 'מחק', 'מחקי', 'הסרה', 'הסר', 'הסירי', 'cancel', 'cancellation', 'delete', 'remove', 'removal',
+].map((w) => stemWord(w)));
+/** Words that point at the shopping rows. */
+const SHOPPING_WORDS = new Set(['קניות', 'קנייה', 'סופר', 'shopping', 'groceries', 'grocery'].map((w) => stemWord(w)));
+const FILLER = new Set(['את', 'של', 'רק', 'בלי', 'חוץ', 'מ', 'the', 'only', 'without', 'except', 'just', 'עם', 'על']);
+
+/** One lower-cased word without the one-letter prefixes Hebrew glues on. */
+function stemWord(raw: string): string {
+  let w = raw.toLocaleLowerCase();
+  for (let i = 0; i < 2 && w.length > 3 && /^[הבלומשכ]/.test(w) && /[א-ת]/.test(w); i++) w = w.slice(1);
+  return w;
+}
+
+function wordsOf(text: string): string[] {
+  return (text.match(/[\p{L}\p{N}]+/gu) ?? []).map(stemWord).filter((w) => w.length >= 2);
+}
+
 /**
- * What she is told to ask: exactly this one change, in one short Hebrew
- * sentence. `lead` says what just happened (the walk starts, or the previous
- * row was answered).
+ * The rows a spoken description points at: the ones sharing the most of its
+ * words (a title or a day), all the removals for "הביטול", or all the
+ * shopping rows for "הקניות". Rows can tie and all are returned — dropping a
+ * row only ever approves LESS, so a tie errs on the safe side.
  */
-export function askAboutLine(
-  item: PendingItem,
-  n: number,
-  total: number,
-  destructive: boolean,
-  lead: string,
-): string {
-  return (
-    `[APP] ${lead} Ask the user about EXACTLY this one change (${n} of ${total}), in one short sentence in Hebrew: ` +
-    `"${itemLabel(item)}".` +
-    (destructive
-      ? ' It takes something away, so say plainly what will be removed or cancelled (for example "למחוק/להסיר/לבטל את ...?").'
-      : '') +
-    ' Do not mention or ask about the other changes, and do not ask for a yes for all of them. ' +
-    'Wait for the answer: the app reads it and tells you the next step. If the answer is neither yes nor no, ask the same question again briefly. ' +
-    'Do not call confirm_changes.'
-  );
+export function rowsDescribedBy(items: PendingItem[], description: string): PendingItem[] {
+  const said = wordsOf(description).filter((w) => !FILLER.has(w));
+  if (said.length === 0) return [];
+  const scored = items.map((item) => {
+    const own = wordsOf([item.title, item.detail ?? '', ...(item.lines ?? [])].join(' '));
+    let score = said.filter((w) =>
+      own.some((o) => o === w || (Math.min(o.length, w.length) >= 4 && (o.startsWith(w) || w.startsWith(o)))),
+    ).length;
+    if (said.some((w) => REMOVAL_WORDS.has(w)) && isDestructiveItem(item)) score += 1;
+    if (said.some((w) => SHOPPING_WORDS.has(w)) && item.section === 'shopping') score += 1;
+    return { item, score };
+  });
+  const top = Math.max(0, ...scored.map((s) => s.score));
+  return top > 0 ? scored.filter((s) => s.score === top).map((s) => s.item) : [];
+}
+
+export interface DropOutcome {
+  /** The rows left ticked. */
+  selected: string[];
+  /** The rows dropped by this call. */
+  dropped: PendingItem[];
+  /** Descriptions that matched no row. */
+  unmatched: string[];
+}
+
+/** Unticks the rows the descriptions point at. Only rows still ticked can be dropped. */
+export function dropRows(items: PendingItem[], selected: string[], descriptions: string[]): DropOutcome {
+  const ticked = items.filter((i) => selected.includes(i.key));
+  const drop = new Set<string>();
+  const unmatched: string[] = [];
+  for (const d of descriptions) {
+    const rows = rowsDescribedBy(ticked, d);
+    if (rows.length === 0) unmatched.push(d);
+    for (const r of rows) drop.add(r.key);
+  }
+  return {
+    selected: selected.filter((k) => !drop.has(k)),
+    dropped: ticked.filter((i) => drop.has(i.key)),
+    unmatched,
+  };
 }
 
 /**
  * What she is told when a change she made is held for approval: that
  * nothing is saved yet, so her sentence cannot be "done".
  *
- * `rows` is how many distinct changes the card now holds. With more than one
- * the app goes through them one at a time, so she must not ask for one yes.
+ * `items` is every change now on the card. With more than one, a yes from the
+ * user approves ALL of them, so her question must name each one — otherwise
+ * she asked about the groceries, they said yes, and the cancelled dinner went
+ * with it.
  */
-export function heldResult(original: string, rows = 1): string {
+export function heldResult(original: string, items: PendingItem[] = []): string {
   let prepared: unknown = undefined;
   try {
     const parsed = JSON.parse(original) as Record<string, unknown>;
@@ -664,18 +610,20 @@ export function heldResult(original: string, rows = 1): string {
   } catch {
     /* not JSON: nothing to carry over */
   }
+  const many = items.length > 1;
   return JSON.stringify({
     ok: false,
     waitingForApproval: true,
     error: 'Nothing is saved yet. The change is on the user\'s screen waiting for their approval.',
     ...(prepared ? { prepared } : {}),
-    instruction:
-      rows > 1
-        ? `${rows} separate changes are on the user's screen, nothing is saved. Say in ONE short sentence that you prepared ${rows} changes ` +
-          'and ask if you should go through them one by one. Do NOT ask for one yes for all of them and do NOT say anything is done, booked, added or deleted. ' +
-          'After their answer the app marks each change on screen and tells you which one to ask about, one at a time. Do not call confirm_changes.'
-        : 'Say in ONE short sentence what you prepared and ask them to approve it — they can tap Approve or say yes. ' +
-          'Do NOT say it is done, booked, added or deleted. ' +
-          'If they say yes, call confirm_changes with approve: true; if no, call it with approve: false and ask what to change.',
+    ...(many ? { changesOnCard: items.map(itemLabel) } : {}),
+    instruction: many
+      ? `The card now holds ${items.length} changes (changesOnCard). A yes from the user approves ALL of them, so ask ONE short question in Hebrew that names EVERY change on the card — none left out, removals and cancellations said plainly — and ends "לאשר הכל?". ` +
+        'Example: "לבטל את ארוחת שישי ולהסיר יין ועוגה מהקניות? לאשר הכל?". Never ask about only some of them. ' +
+        'Do NOT say anything is done, booked, added or deleted. If they approve, the app saves it all and tells you. ' +
+        'If they approve only part ("רק את הביטול", "בלי הקניות"), call drop_pending_changes with the rows they did NOT want, then ask again about what is left; never call confirm_changes for a partial answer.'
+      : 'Say in ONE short sentence what you prepared and ask them to approve it — they can tap Approve or say yes. ' +
+        'Do NOT say it is done, booked, added or deleted. ' +
+        'If they say yes, call confirm_changes with approve: true; if no, call it with approve: false and ask what to change.',
   });
 }

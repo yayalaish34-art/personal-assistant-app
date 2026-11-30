@@ -254,11 +254,12 @@ describe('a delete lands only on an entry the user named', () => {
   const dinner: Ev = { id: 'dinner', title: 'ארוחת שישי אצל אמא', startsAt: at('2026-12-04', '19:00'), endsAt: at('2026-12-04', '22:00') };
   const wrong = { id: 'bug', matchTitle: 'תקלה' };
 
-  it('refuses "תקלה" when she asked to cancel Friday dinner, and shows the picker', async () => {
+  it('refuses "תקלה" when she asked to cancel Friday dinner, and says it was not found', async () => {
     const { result, actions } = await run('delete_event', wrong, turn(snap(events), { request: 'תבטלי את ארוחת שישי' }));
     expect(result.ok).toBe(false);
+    expect(result.found).toBe(false);
     expect(result.error).toContain('is not what the user named');
-    expect(result.instruction).toContain('present_delete_picker');
+    expect(result.instruction).toContain('לא מצאתי');
     expect(actions).toEqual([]);
   });
 

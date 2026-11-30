@@ -2,10 +2,13 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated,
   Easing,
+  Keyboard,
   Modal,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View,
   useWindowDimensions,
 } from 'react-native';
@@ -23,6 +26,12 @@ import { Pressable, useReducedMotion } from './motion';
 import { alignStart, isRTL, locale, ltr, t } from '../lib/i18n';
 import { to12h } from '../lib/tasks';
 import {
+  commitInput,
+  dateInputText,
+  dateOrderFor,
+  timeInputText,
+} from '../lib/dateTimeInput';
+import {
   addDays,
   formatDateLabel,
   formatMonthTitle,
@@ -38,12 +47,19 @@ import {
 } from '../lib/datePicker';
 import { colors, font, NIGHT, radius, spacing, themed } from '../theme';
 
-// A date or a time, picked rather than typed.
+// A date or a time, picked or typed.
 //
-// The field is a button that looks like the form's other fields; tapping it
-// opens a sheet from the foot of the screen with a month calendar or two
-// columns of hours and minutes. No keyboard is involved, so nothing can be
-// typed in the wrong shape and nothing slides over the form.
+// The field is an input that looks like the form's other fields: tap the text
+// and type — "14:30", "1430", "5.12", "05/12/2026" — or tap the icon at its
+// start, which opens a sheet from the foot of the screen with a month calendar
+// or two columns of hours and minutes.
+//
+// What is typed is read by lib/dateTimeInput. A value it understands goes to
+// the form at once, as it is typed, so a Save tapped with the keys still up
+// (the form's taps don't take focus away) saves what is on screen; text it
+// can't read gets an inline error once the field is left, and is reported to
+// the form through `onValidity` so Save can refuse rather than quietly keep
+// the old value.
 //
 // Pure JS on purpose: a native date picker would need a new build of the app,
 // and the installed dev build has to keep working as it is.
@@ -78,6 +94,10 @@ type Props = {
   fallback?: string;
   /** Edged in the delete red, for a field the form is warning about. */
   invalid?: boolean;
+  /** The text field gained focus: the form scrolls it clear of the keyboard. */
+  onFocus?: () => void;
+  /** Whether the text typed in is something that can't be read as a date or time. */
+  onValidity?: (bad: boolean) => void;
 };
 
 export function DateTimeField({
@@ -89,9 +109,19 @@ export function DateTimeField({
   clearable = false,
   fallback,
   invalid = false,
+  onFocus,
+  onValidity,
 }: Props) {
   const [open, setOpen] = useState(false);
+  /** The text being typed; null when the field is at rest and shows the value. */
+  const [draft, setDraft] = useState<string | null>(null);
+  /** The text was left unreadable: say so under the field. */
+  const [bad, setBad] = useState(false);
+  const focused = useRef(false);
+  const inputRef = useRef<TextInput>(null);
+  const reported = useRef(false);
   const rtl = isRTL();
+  const order = dateOrderFor(locale());
   const Icon = mode === 'date' ? CalendarIcon : Clock;
   const shown = value
     ? mode === 'date'
@@ -99,34 +129,113 @@ export function DateTimeField({
       : ltr(to12h(value))
     : '';
 
+  const report = (next: boolean) => {
+    if (reported.current === next) return;
+    reported.current = next;
+    onValidity?.(next);
+  };
+  // A field that goes away can't be holding Save back.
+  useEffect(() => () => {
+    if (reported.current) onValidity?.(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // The value changed from outside — the picker, or the form loading a row —
+  // and the field isn't being typed in: it goes back to showing the value.
+  useEffect(() => {
+    if (focused.current) return;
+    setDraft(null);
+    setBad(false);
+    report(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [value]);
+
+  const editText = value
+    ? mode === 'date'
+      ? dateInputText(value, order)
+      : timeInputText(value)
+    : '';
+
+  /** Reads the text. A good value goes to the form now; returns what it was. */
+  const read = (text: string) => {
+    const r = commitInput(mode, text, { order });
+    if (r.kind === 'ok' && r.value !== value) onChange(r.value);
+    if (r.kind === 'empty' && clearable && value) onChange('');
+    report(r.kind === 'invalid');
+    return r;
+  };
+
+  const finish = () => {
+    focused.current = false;
+    if (draft === null) return;
+    const r = read(draft);
+    if (r.kind === 'invalid') {
+      setBad(true);
+      return;
+    }
+    // Empty on a field that can't be empty goes back to what it was.
+    setBad(false);
+    setDraft(null);
+  };
+
+  const hasError = invalid || bad;
+
   return (
-    <>
-      <Pressable
-        onPress={() => {
-          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-          setOpen(true);
-        }}
-        style={({ pressed }) => [
+    <View>
+      <View
+        style={[
           styles.field,
           { flexDirection: rtl ? 'row-reverse' : 'row' },
-          invalid && styles.fieldInvalid,
-          pressed && styles.pressedDim,
+          hasError && styles.fieldInvalid,
         ]}
-        accessibilityRole="button"
-        accessibilityLabel={`${label}: ${shown || placeholder}`}
       >
-        <Icon color={colors.textMuted} size={17} />
-        <Text
-          numberOfLines={1}
-          style={[
-            styles.fieldText,
-            !shown && styles.fieldPlaceholder,
-            { textAlign: alignStart() },
-          ]}
+        <Pressable
+          onPress={() => {
+            Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+            inputRef.current?.blur();
+            Keyboard.dismiss();
+            setOpen(true);
+          }}
+          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          style={({ pressed }) => [styles.iconBtn, pressed && styles.pressedDim]}
+          accessibilityRole="button"
+          accessibilityLabel={`${label}: ${t('input.openPicker')}`}
         >
-          {shown || placeholder}
+          <Icon color={colors.textMuted} size={17} />
+        </Pressable>
+        <TextInput
+          ref={inputRef}
+          value={draft ?? shown}
+          onChangeText={(text) => {
+            setDraft(text);
+            setBad(false);
+            read(text);
+          }}
+          onFocus={() => {
+            focused.current = true;
+            setDraft(editText);
+            setBad(false);
+            onFocus?.();
+          }}
+          onBlur={finish}
+          onSubmitEditing={() => inputRef.current?.blur()}
+          selectTextOnFocus
+          placeholder={placeholder}
+          placeholderTextColor={colors.textMuted}
+          selectionColor={NIGHT.blue[0]}
+          keyboardType={Platform.OS === 'ios' ? 'numbers-and-punctuation' : 'numeric'}
+          returnKeyType="done"
+          autoCorrect={false}
+          autoCapitalize="none"
+          style={[styles.fieldText, { textAlign: alignStart() }, !shown && !draft && styles.fieldPlaceholder]}
+          accessibilityLabel={`${label}: ${shown || placeholder}`}
+        />
+      </View>
+      {bad ? (
+        <Text style={[styles.inputError, { textAlign: alignStart() }]} accessibilityLiveRegion="polite">
+          {t(mode === 'date' ? 'input.badDate' : 'input.badTime')}
         </Text>
-      </Pressable>
+      ) : null}
       <PickerSheet
         open={open}
         mode={mode}
@@ -138,9 +247,13 @@ export function DateTimeField({
         onPick={(next) => {
           setOpen(false);
           if (next !== value) onChange(next);
+          // Picked after typing something unreadable: the pick wins.
+          setDraft(null);
+          setBad(false);
+          report(false);
         }}
       />
-    </>
+    </View>
   );
 }
 
@@ -574,7 +687,7 @@ const styles = themed(() =>
     /** The form's `Field` look: same ground, edge, corner and height. */
     field: {
       alignItems: 'center',
-      gap: 10,
+      gap: 6,
       minHeight: 52,
       backgroundColor: colors.surfaceAlt,
       borderWidth: StyleSheet.hairlineWidth,
@@ -585,14 +698,19 @@ const styles = themed(() =>
       direction: 'ltr',
     },
     fieldInvalid: { borderColor: colors.danger, borderWidth: 1 },
+    /** The picker's button: the icon, with a thumb's worth of room around it. */
+    iconBtn: { width: 28, height: 40, alignItems: 'center', justifyContent: 'center' },
     fieldText: {
       flex: 1,
       minWidth: 0,
       paddingVertical: 16,
+      paddingHorizontal: 0,
       fontSize: 15,
       ...font(500),
       color: colors.text,
     },
+    /** What is wrong with the text typed, said under the field. */
+    inputError: { ...font(500), fontSize: 13, color: colors.danger, marginTop: 6 },
     fieldPlaceholder: { ...font(400), color: colors.textMuted },
 
     // ── The sheet ──

@@ -247,6 +247,7 @@ export default function EntryFormScreen() {
       setKeyboardRoom(Math.max(screenH - top, 0));
       // After the room has been laid out, or there is nothing to scroll into.
       setTimeout(revealFocused, 60);
+      setTimeout(revealFocused, 320);
     });
     const hide = Keyboard.addListener('keyboardDidHide', () => {
       keyboardTop.current = null;
@@ -261,7 +262,19 @@ export default function EntryFormScreen() {
   }, []);
   /** Moving from one field to another with the keys already up fires no show. */
   const onFieldFocus = () => {
-    if (keyboardTop.current != null) setTimeout(revealFocused, 60);
+    if (keyboardTop.current != null) {
+      setTimeout(revealFocused, 60);
+      // Again once the keys have settled: the first pass can run mid-animation.
+      setTimeout(revealFocused, 320);
+    }
+  };
+
+  // Date and time fields whose typed text can't be read. Save refuses while any
+  // is in that state, rather than quietly keeping the value from before.
+  const badFields = useRef(new Set<string>());
+  const watch = (key: string) => (bad: boolean) => {
+    if (bad) badFields.current.add(key);
+    else badFields.current.delete(key);
   };
 
   // Editing: pull the row in and fill the fields from it.
@@ -330,6 +343,10 @@ export default function EntryFormScreen() {
   const save = async () => {
     if (!title.trim()) {
       Alert.alert(t('form.missingTitle'), t('form.missingTitleBody'));
+      return;
+    }
+    if (badFields.current.size > 0) {
+      Alert.alert(t('input.fixFirstTitle'), t('input.fixFirstBody'));
       return;
     }
     // A task due before it starts. The same check the warning under the due
@@ -716,7 +733,7 @@ export default function EntryFormScreen() {
           </Entrance>
         ) : null}
 
-        {/* Dates and times are picked from a sheet, never typed: the date at
+        {/* Dates and times are picked from a sheet or typed in: the date at
             the start of the row, its time after it. A task can carry a start
             as well as a due date; an event's start lives in the next group. */}
         {isTask ? (
@@ -732,6 +749,8 @@ export default function EntryFormScreen() {
                   placeholder={t('form.pickDate')}
                   fallback={date || undefined}
                   clearable
+                  onFocus={onFieldFocus}
+                  onValidity={watch('startDate')}
                 />
               </View>
               <View style={styles.timeCol}>
@@ -743,6 +762,8 @@ export default function EntryFormScreen() {
                   placeholder={t('form.pickTime')}
                   fallback="09:00"
                   clearable
+                  onFocus={onFieldFocus}
+                  onValidity={watch('startTime')}
                 />
               </View>
             </View>
@@ -768,6 +789,8 @@ export default function EntryFormScreen() {
                   fallback={isTask ? startDate || undefined : undefined}
                   clearable={isTask}
                   invalid={isTask && dueNotAfterStart}
+                  onFocus={onFieldFocus}
+                  onValidity={watch('date')}
                 />
               </View>
               <View style={styles.timeCol}>
@@ -784,6 +807,8 @@ export default function EntryFormScreen() {
                   }
                   clearable={isTask}
                   invalid={isTask && dueNotAfterStart}
+                  onFocus={onFieldFocus}
+                  onValidity={watch('time')}
                 />
               </View>
             </View>
@@ -818,6 +843,8 @@ export default function EntryFormScreen() {
                     fallback={plusHour(time || '09:00')}
                     clearable
                     invalid={endBeforeStart}
+                    onFocus={onFieldFocus}
+                    onValidity={watch('endTime')}
                   />
                 </View>
                 {/* Holds the end time to the width of the start time above it. */}

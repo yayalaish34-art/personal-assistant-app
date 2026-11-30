@@ -4,7 +4,7 @@ import { Platform } from 'react-native';
 
 import { t } from './i18n';
 import { minutesBeforeStart, readExtraReminders, type ExtraReminder } from './prep';
-import { REMINDER_CHANNEL, requestNotifications } from './permissions';
+import { REMINDER_CHANNEL, ensureReminderChannel, requestNotifications } from './permissions';
 import { storage } from './storage';
 import { estimateTravelMinutes, estimateWithTraffic, eventPoint } from './travel';
 
@@ -27,6 +27,8 @@ let configured = false;
 export function configureOnce(): void {
   if (configured) return;
   configured = true;
+  // Create the Android channel at startup, before anything is scheduled.
+  void ensureReminderChannel();
   Notifications.setNotificationHandler({
     handleNotification: async () => ({
       shouldShowBanner: true,

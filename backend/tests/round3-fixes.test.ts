@@ -281,10 +281,11 @@ describe('moving an entry needs the user\'s hour and pick', () => {
 
   it('the prompt, the live rules and the tool say to ask first', () => {
     const prompt = buildSystemPrompt({ language: 'he', timezone: ZONE, now: NOW, snapshot: snap() });
-    expect(prompt).toContain('באותה שעה, עשר?');
-    expect(LIVE_RULES.join('\n')).toContain('באותה שעה,');
+    // Round 4: the question also names the entry and offers the free windows.
+    expect(prompt).toContain('לאיזו שעה?');
+    expect(LIVE_RULES.join('\n')).toContain('לאיזו שעה?');
     const tool = ACTION_TOOLS.find((x) => x.function.name === 'update_event')!;
-    expect(tool.function.description).toContain('באותה שעה, עשר?');
+    expect(tool.function.description).toContain('free windows');
   });
 });
 

@@ -12,6 +12,7 @@ import {
 } from 'react-native';
 import { useFocusEffect, useNavigation } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import { LinearGradient } from 'expo-linear-gradient';
 import {
@@ -78,9 +79,15 @@ const PROFILE_PHOTO_URI = 'https://i.pravatar.cc/220?img=47';
 type ViewMode = 'day' | 'week' | 'month';
 const MODES: ViewMode[] = ['day', 'week', 'month'];
 
-/** The hours the timeline covers. Anything earlier is clamped to the top. */
-const FIRST_HOUR = 8;
-const LAST_HOUR = 20;
+/**
+ * The hours the timeline covers: the whole day, so a 23:00 event has a row to
+ * sit in. The last row (23:00) runs to 24:00. The view opens scrolled to
+ * `OPEN_HOUR`, or to the first entry of the day, so the empty small hours
+ * don't greet anyone.
+ */
+const FIRST_HOUR = 0;
+const LAST_HOUR = 23;
+const OPEN_HOUR = 8;
 /** Height of one hour row — an entry's block is sized from its duration. */
 const HOUR_HEIGHT = 62;
 /** The least height a day block is drawn at, so a short event stays tappable. */
@@ -322,6 +329,7 @@ function openNavigation(item: AgendaItem): void {
 
 export default function CalendarScreen() {
   const navigation = useNavigation<Nav>();
+  const insets = useSafeAreaInsets();
   const [name, setName] = useState('');
   const [selected, setSelected] = useState<Date>(new Date());
   const [mode, setMode] = useState<ViewMode>('day');
@@ -492,14 +500,17 @@ export default function CalendarScreen() {
           !Number.isNaN(endMs) && !Number.isNaN(startMs) && endMs > startMs
             ? Math.round((endMs - startMs) / 60000)
             : 60;
+        // Capped at 4 hours, and at the end of the day: a block never runs
+        // past 24:00 into the space under the last hour row.
+        const drawn = Math.max(15, Math.min(minutes, 240, (LAST_HOUR + 1) * 60 - startMinutes));
         return {
           item,
           index,
           startMinutes,
           // The length that is drawn, capped the way the height is below.
-          drawnMinutes: Math.min(minutes, 240),
+          drawnMinutes: drawn,
           top: ((startMinutes - FIRST_HOUR * 60) / 60) * HOUR_HEIGHT,
-          height: Math.max(MIN_BLOCK_HEIGHT, (Math.min(minutes, 240) / 60) * HOUR_HEIGHT - 6),
+          height: Math.max(MIN_BLOCK_HEIGHT, (drawn / 60) * HOUR_HEIGHT - 6),
         };
       });
     // Blocks that share time sit side by side instead of one hiding the other.
@@ -511,6 +522,22 @@ export default function CalendarScreen() {
     );
     return placed.map((p, i) => ({ ...p, ...columns[i] }));
   }, [items]);
+
+  // Open the day at its first entry (an hour of air above it), or at OPEN_HOUR
+  // when it has none. The timeline now starts at midnight, so without this the
+  // page would open on the small hours.
+  const scrollRef = useRef<ScrollView>(null);
+  const firstStart = dayEntries.length
+    ? Math.min(...dayEntries.map((e) => e.startMinutes))
+    : null;
+  useEffect(() => {
+    if (mode !== 'day') {
+      scrollRef.current?.scrollTo({ y: 0, animated: false });
+      return;
+    }
+    const hour = firstStart === null ? OPEN_HOUR : Math.max(0, Math.floor(firstStart / 60) - 1);
+    scrollRef.current?.scrollTo({ y: (hour - FIRST_HOUR) * HOUR_HEIGHT, animated: false });
+  }, [shown, mode, firstStart]);
 
   const undated = items.filter((i) => !i.time);
   const monthLabel = selected.toLocaleDateString(locale(), { month: 'long', year: 'numeric' });
@@ -676,7 +703,17 @@ export default function CalendarScreen() {
         </View>
       </Entrance>
 
-      <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.timeline}>
+      <ScrollView
+        ref={scrollRef}
+        showsVerticalScrollIndicator={false}
+        // The page runs under the floating bar to the bottom of the device, so
+        // the end of the scroll has to clear the bar, its raised + and the
+        // home-indicator inset — for the day, the week and the month alike.
+        contentContainerStyle={[
+          styles.timeline,
+          { paddingBottom: TAB_BAR_CLEARANCE + Math.max(insets.bottom, 12) },
+        ]}
+      >
         {/* An empty day says so first. It used to sit under the whole hour
             rail, so finding out there was nothing meant scrolling to the
             bottom of it. */}

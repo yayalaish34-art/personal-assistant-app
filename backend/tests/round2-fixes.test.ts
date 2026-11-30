@@ -137,7 +137,9 @@ describe('a clash comes with alternatives to say', () => {
       expect(alt.spoken).toBeTruthy();
       expect(alt.startsAt).toMatch(/^2026-/);
     }
-    expect(result.instruction).toContain('SAY the first two or three `alternatives` out loud');
+    // Round 4: a clash is one prepared plan, said in one sentence — the times are still spoken words.
+    expect(result.instruction).toContain('DO NOT ASK QUESTIONS ABOUT THIS ONE STEP AT A TIME');
+    expect(result.instruction).toContain('`spoken`');
     expect(result.instruction).not.toContain('Do NOT read the times out');
     // The same options still go to the screen.
     expect(actions[0]!.tool).toBe('offer_times');

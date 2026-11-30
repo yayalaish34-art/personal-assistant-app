@@ -26,7 +26,9 @@ export type PermissionState =
   | 'unavailable';
 
 /** Android drops any notification posted to a channel that does not exist. */
-export const REMINDER_CHANNEL = 'reminders';
+export const REMINDER_CHANNEL = 'reminders-v2';
+/** The earlier channel, created with an invalid sound; Android can't edit it. */
+const LEGACY_REMINDER_CHANNEL = 'reminders';
 
 // ── Microphone ──────────────────────────────────────────────────────────────
 
@@ -99,11 +101,25 @@ export async function requestMicrophone(): Promise<PermissionState> {
 export async function ensureReminderChannel(): Promise<void> {
   if (Platform.OS !== 'android') return;
   try {
+    // `sound` is left out on purpose. In expo-notifications 57 a string there
+    // names a *custom* sound file ('default' logged "Custom sound 'default'
+    // not found in native app"), and `null` means silent. Omitted, the channel
+    // takes the system's default notification sound.
     await Notifications.setNotificationChannelAsync(REMINDER_CHANNEL, {
       name: 'Reminders',
       importance: Notifications.AndroidImportance.HIGH,
-      sound: 'default',
+      enableVibrate: true,
+      vibrationPattern: [0, 250, 250, 250],
+      lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
+      audioAttributes: {
+        usage: Notifications.AndroidAudioUsage.NOTIFICATION,
+        contentType: Notifications.AndroidAudioContentType.SONIFICATION,
+      },
     });
+    // The first version of the channel was made with a broken sound and an
+    // Android channel cannot be edited afterwards, so it was replaced by a new
+    // id. Drop the old one so it doesn't sit in the app's notification settings.
+    await Notifications.deleteNotificationChannelAsync(LEGACY_REMINDER_CHANNEL).catch(() => {});
   } catch {
     /* without a channel the reminder is lost, but the row is still saved */
   }

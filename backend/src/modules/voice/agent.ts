@@ -6,8 +6,8 @@ import { getOpenAI } from '../chat/llm.js';
 import { config } from '../../config.js';
 import { logger } from '../../lib/logger.js';
 import { reviewSchedule, type KnownEvent, type ProposedEvent } from './schedule.js';
-import { findTime, fromLocal, today, type AvailabilityEvent } from './availability.js';
-import { toZonedIso } from './slots.js';
+import { UNKNOWN_PLACE_MINUTES, findTime, freeWindowsForDay, fromLocal, today, type AvailabilityEvent } from './availability.js';
+import { findFreeSlots, toZonedIso } from './slots.js';
 import { planSeries } from './recurrence.js';
 import {
   geocode,
@@ -102,7 +102,7 @@ const PLACE_WORDS_HELP =
   ' Whatever name the user said here IS a place — a town, a mall, a street, a business — even when you did not quite catch it: never a product, a model number or a brand item ("Canon CR-N300" was "קניון קריית אונו"). In a Hebrew conversation write it in Hebrew letters, as you heard it ("קריית אונו", never "Kiryat Ono" or "Crea Tono"); a name in English letters is sent back. If you cannot make it out, ask the user to say the place again instead of guessing.';
 
 const CONFIRMED_CLASH_HELP =
-  'Set true ONLY when you already told the user another task or event is at that time and they explicitly said to put it there anyway. Never set it on a first attempt.';
+  'Set true when another task or event is at that time and the user explicitly wants THIS one there anyway — they said it is more urgent / more important, or to put it there, or to move the other one — and you are preparing the whole plan: this entry here AND the other entry moved to the free slot the clash result suggested (suggestedMove), all on the approval card. Never set it when the user said nothing about the clash.';
 
 const CONFIRMED_TIGHT_HELP =
   'Set true ONLY when you already told the user this time is close to another event whose place is unknown and they explicitly said to book it anyway. Never set it on a first attempt.';
@@ -1361,6 +1361,7 @@ export const ACTION_TOOLS = [
             type: 'boolean',
             description: CONFIRMED_TIGHT_HELP,
           },
+          confirmedClash: { type: 'boolean', description: CONFIRMED_CLASH_HELP },
           confirmedPast: { type: 'boolean', description: CONFIRMED_PAST_HELP },
         },
         required: ['title', 'startsAt'],
@@ -1372,7 +1373,7 @@ export const ACTION_TOOLS = [
     function: {
       name: 'update_event',
       description:
-        'Move or rename an event. The id must come from the agenda you were given, and be the event the user named — if nothing on the agenda is what they named, say you did not find it; never take another one. Moving needs the new HOUR from the user ("to Friday" alone is not an hour: ask "באיזו שעה?" or "באותה שעה, עשר?" first), and which event when several fit that day; the server refuses a move otherwise and you ask.',
+        'Move or rename an event. The id must come from the agenda you were given, and be the event the user named — if nothing on the agenda is what they named, say you did not find it; never take another one. Moving needs the new HOUR from the user ("to Friday" alone is not an hour): the server then refuses and returns the entry and the free windows on the new day, and you ask ONE question naming the entry and offering the windows. When it is the second half of a clash plan (the new entry is already prepared with confirmedClash), pass the suggestedMove arguments from the clash result.',
       parameters: {
         type: 'object',
         properties: {
@@ -1385,6 +1386,7 @@ export const ACTION_TOOLS = [
           location: { type: 'string', description: 'Where it happens, if that is changing.' },
           wholeSeries: { type: 'boolean', description: WHOLE_SERIES_HELP },
           confirmedTight: { type: 'boolean', description: CONFIRMED_TIGHT_HELP },
+          confirmedClash: { type: 'boolean', description: CONFIRMED_CLASH_HELP },
           confirmedPast: { type: 'boolean', description: CONFIRMED_PAST_HELP },
           confirmedTime: { type: 'boolean', description: CONFIRMED_TIME_HELP },
           confirmedTarget: { type: 'boolean', description: CONFIRMED_TARGET_HELP },
@@ -1729,6 +1731,7 @@ const ARG_SCHEMAS = {
     note: z.string().optional(),
     location: z.string().max(120).optional(),
     confirmedTight: z.boolean().optional(),
+    confirmedClash: z.boolean().optional(),
     confirmedPast: z.boolean().optional(),
   }),
   update_event: z.object({
@@ -1741,6 +1744,7 @@ const ARG_SCHEMAS = {
     location: z.string().max(120).optional(),
     wholeSeries: z.boolean().optional(),
     confirmedTight: z.boolean().optional(),
+    confirmedClash: z.boolean().optional(),
     confirmedPast: z.boolean().optional(),
     confirmedTime: z.boolean().optional(),
     confirmedTarget: z.boolean().optional(),
@@ -2584,10 +2588,26 @@ export function buildSystemPrompt(input: {
     '  If they approve only part ("רק את הביטול", "בלי הקניות"), call',
     '  drop_pending_changes with what they did NOT want, then ask again about what',
     '  is left. Never go through the changes one by one unless they ask.',
-    '- Moving an entry ("move Thursday\'s meeting to Friday"): you need the user\'s',
-    '  own words for WHICH entry (if several fall on that day, ask which) and for',
-    '  the HOUR on the new day — "to Friday" is not an hour. Ask first: "באיזו שעה',
-    '  ביום שישי?" or "באותה שעה, עשר?". The server refuses a move otherwise.',
+    '- Moving an entry ("move Thursday\'s meeting to Friday"): "to Friday" is not an',
+    '  hour, so the server refuses the move and returns the entry it resolved plus',
+    '  the free windows on the new day. Ask ONE short question that NAMES the entry',
+    '  (even if it is the only one) and offers the windows, as the result\'s `question`',
+    '  says: "להזיז את \'פגישה עם רון\' מחמישי בעשר לשישי? בשישי פנוי מתשע עד אחת',
+    '  עשרה ומשתיים עד חמש — לאיזו שעה?". If several fall on that day and none was',
+    '  named, ask which, with their times.',
+    '- PREFER ONE COMPLETE PLAN: prepare all the changes a request needs on the',
+    '  card and ask ONCE to approve them all ("לאשר הכל?"). Ask a question first only',
+    '  when a required fact (which entry, a time for something with no sensible',
+    '  default) is truly missing. If something does not suit the user they say "לא,',
+    '  תעשי אחרת" and you redo the plan their way, again in one go.',
+    '- A CLASH is the clearest case: when a new entry takes a time another entry',
+    '  holds, do not ask about each step. Prepare the whole plan in the same turn —',
+    '  the new entry at its time with confirmedClash: true AND the other entry moved',
+    '  to the `suggestedMove` slot (call update_event with its updateArguments) —',
+    '  then say it in one sentence ("אליהו בתשע, וירון עובר לעשר. לאשר הכל?"). When the',
+    '  user gave no priority, keep the old entry, put the new one at the nearest free',
+    '  time (the first `alternatives`) and ask once "לאשר?". Never move anything the',
+    '  plan does not name.',
     '- NEVER claim an entry exists, was found, or was changed unless a tool result',
     '  returned it. If the entry the user named is not on the agenda ("cancel the',
     '  meeting with Ofaki" and there is none), say plainly "לא מצאתי פגישה עם אופקי"',
@@ -3067,9 +3087,19 @@ export async function executeToolCall(
   // A delete has to be of something the user named, and a task has to be at a
   // time the user gave — both checked against their own words.
   const said = input.request ?? (input.text || undefined);
-  const unnamed = outcome.action ? reviewTarget(outcome.action, input.snapshot, said) : null;
+  // A move that is the other half of a clash plan she already prepared this turn
+  // (the new entry is on the card with confirmedClash) is part of that plan: it
+  // needs neither an hour nor a name from the user's own words.
+  const inPlan = outcome.action ? isClashPlanMove(outcome.action, input.snapshot, actions) : false;
+  const unnamed = outcome.action && !inPlan ? reviewTarget(outcome.action, input.snapshot, said) : null;
   if (unnamed) return answered(unnamed);
-  const unmoved = outcome.action ? reviewMove(outcome.action, input.snapshot, said, input.timezone, input.language) : null;
+  const unmoved =
+    outcome.action && !inPlan
+      ? await reviewMove(outcome.action, input.snapshot, said, input.timezone, input.language, {
+          now: input.now.getTime(),
+          profile: input.profile,
+        })
+      : null;
   if (unmoved) return answered(unmoved);
   const unasked = outcome.action ? reviewUnaskedTime(outcome.action, said) : null;
   if (unasked) return answered(unasked);
@@ -6133,24 +6163,138 @@ function reviewTarget(action: VoiceAction, snapshot: Snapshot, request: string |
   });
 }
 
+/** The weekday as said in a sentence: "חמישי" (Hebrew, no "יום"), "Thursday" otherwise. */
+function weekdayWord(language: string, zone: string, ms: number): string {
+  const name = new Intl.DateTimeFormat(language === 'he' ? 'he-IL' : 'en-US', {
+    timeZone: zone,
+    weekday: 'long',
+  }).format(new Date(ms));
+  return language === 'he' ? name.replace(/^יום\s*/, '') : name;
+}
+
+/** "מתשע עד אחת עשרה" for a window — Hebrew only. */
+function spokenRangeOf(language: string, zone: string, from: string, to: string): string | undefined {
+  const start = spokenClock(language, zone, Date.parse(from));
+  const end = spokenClock(language, zone, Date.parse(to));
+  return start && end ? `מ${start} עד ${end}` : undefined;
+}
+
+/** The questionnaire's hours as the availability helpers want them. */
+function availabilityPrefs(profile?: Profile) {
+  return profile
+    ? {
+        sleepStartHour: profile.sleepStartHour,
+        sleepEndHour: profile.sleepEndHour,
+        bufferMinutes: profile.bufferMinutes,
+      }
+    : undefined;
+}
+
+/** How many free windows a question about a move reads out. */
+const MOVE_WINDOWS_SAID = 4;
+
+interface SaidWindow {
+  startsAt: string;
+  endsAt: string;
+  minutes: number;
+  spokenRange?: string;
+}
+
+/**
+ * The free windows on the day an entry is being moved to, with the words to say
+ * them. Computed in code from the agenda (and the user's waking hours): she
+ * reads them, she does not work them out. Windows too short for the entry are
+ * left out; at most four are returned, in the order of the day.
+ */
+async function freeWindowsFor(
+  targetIso: string,
+  excludeEventId: string | undefined,
+  minutesNeeded: number,
+  snapshot: Snapshot,
+  zone: string,
+  language: string,
+  now: number,
+  profile?: Profile,
+): Promise<{ date: string; weekday: string; windows: SaidWindow[] } | null> {
+  const targetMs = Date.parse(targetIso);
+  if (!Number.isFinite(targetMs)) return null;
+  const date = today(zone, targetMs);
+  const busy: AvailabilityEvent[] = snapshot.events
+    .filter((e) => e.id !== excludeEventId)
+    .map((e) => ({ title: e.title, startsAt: e.startsAt, endsAt: e.endsAt ?? null, location: e.location ?? null }));
+  let day;
+  try {
+    day = await freeWindowsForDay(date, busy, zone, now, availabilityPrefs(profile));
+  } catch (err) {
+    logger.warn({ err }, 'free windows for a move could not be worked out');
+    return null;
+  }
+  const windows = day.windows
+    .filter((w) => w.minutes >= minutesNeeded)
+    .slice(0, MOVE_WINDOWS_SAID)
+    .map((w) => {
+      const spokenRange = spokenRangeOf(language, zone, w.startsAt, w.endsAt);
+      return { startsAt: w.startsAt, endsAt: w.endsAt, minutes: w.minutes, ...(spokenRange ? { spokenRange } : {}) };
+    });
+  return { date, weekday: weekdayWord(language, zone, targetMs), windows };
+}
+
+/**
+ * Whether this update moves the entry that a clash plan is making room from.
+ *
+ * "Eliyahu at nine, he is more urgent" while Yaron holds nine: she prepares the
+ * new entry with confirmedClash and then moves Yaron to the free slot the clash
+ * result suggested, all on one card. That move is not a guess she made — it is
+ * the second half of a plan the user will approve — so it is not stopped for
+ * "which one" and "what hour". It is recognised here by what is already
+ * prepared this turn: a create or a move with confirmedClash, sitting on this
+ * entry's current time.
+ */
+function isClashPlanMove(action: VoiceAction, snapshot: Snapshot, prepared: VoiceAction[]): boolean {
+  if (action.tool !== 'update_event') return false;
+  const id = typeof action.arguments.id === 'string' ? action.arguments.id : '';
+  const row = snapshot.events.find((e) => e.id === id);
+  if (!row) return false;
+  const rowStart = Date.parse(row.startsAt);
+  if (!Number.isFinite(rowStart)) return false;
+  const rowEndRaw = row.endsAt ? Date.parse(row.endsAt) : Number.NaN;
+  const rowEnd = Number.isFinite(rowEndRaw) && rowEndRaw > rowStart ? rowEndRaw : rowStart + 60 * 60_000;
+  return prepared.some((p) => {
+    if (p.arguments.confirmedClash !== true) return false;
+    if (p.tool !== 'create_event' && p.tool !== 'update_event') return false;
+    if (p.tool === 'update_event' && p.arguments.id === id) return false;
+    const start = typeof p.arguments.startsAt === 'string' ? Date.parse(p.arguments.startsAt) : Number.NaN;
+    if (!Number.isFinite(start)) return false;
+    const endRaw = typeof p.arguments.endsAt === 'string' ? Date.parse(p.arguments.endsAt) : Number.NaN;
+    const end = Number.isFinite(endRaw) && endRaw > start ? endRaw : start + 60 * 60_000;
+    return start < rowEnd && end > rowStart;
+  });
+}
+
 /**
  * A move needs the user's own words for WHICH entry and for the HOUR.
  *
  * "Move the Thursday meeting to Friday" was done at once — on whichever meeting
  * she picked, at whatever hour she chose. So an update that changes when an
- * entry is, with a request that never says an hour, is not prepared: she asks
- * ("באיזו שעה? או באותה שעה, עשר?"). And when several entries fall on that day
- * and the user named none of them, she asks which. After the user answers she
- * calls again with confirmedTarget / confirmedTime. A request-less call (an
- * older build) is not checked.
+ * entry is, with a request that never says an hour, is not prepared: she asks.
+ * And when several entries fall on that day and the user named none of them,
+ * she asks which. After the user answers she calls again with confirmedTarget /
+ * confirmedTime. A request-less call (an older build) is not checked.
+ *
+ * The refusal does the work of the question: it names the entry it resolved
+ * (title and current time, spoken), carries the free windows on the new day,
+ * and hands her the whole question — "להזיז את 'פגישה עם רון' מחמישי בעשר
+ * לשישי? בשישי פנוי מתשע עד אחת עשרה ומשתיים עד חמש — לאיזו שעה?" — so the
+ * user is never left to guess which meeting it is, or what is open.
  */
-function reviewMove(
+async function reviewMove(
   action: VoiceAction,
   snapshot: Snapshot,
   request: string | undefined,
   zone: string,
   language: string,
-): string | null {
+  ctx: { now: number; profile?: Profile } = { now: Date.now() },
+): Promise<string | null> {
   const tool = action.tool;
   if (tool !== 'update_event' && tool !== 'update_task') return null;
   if (!request?.trim()) return null;
@@ -6181,6 +6325,45 @@ function reviewMove(
   const spokenOf = (iso: string) => spokenField(language, zone, iso);
   const kindWord = onTasks ? 'tasks' : 'events';
 
+  // The new day, as far as the model's call says: its date is enough to look up
+  // what is free there (the hour in it is her guess and is never used).
+  const targetIso = onTasks
+    ? typeof a.dueAt === 'string'
+      ? a.dueAt
+      : null
+    : typeof a.startsAt === 'string'
+      ? a.startsAt
+      : null;
+  const rowStart = row.when ? Date.parse(row.when) : Number.NaN;
+  const rowEnd = row.end ? Date.parse(row.end) : Number.NaN;
+  const minutesNeeded = onTasks
+    ? 30
+    : Number.isFinite(rowStart) && Number.isFinite(rowEnd) && rowEnd > rowStart
+      ? Math.round((rowEnd - rowStart) / 60_000)
+      : 60;
+  const targetDay = targetIso
+    ? await freeWindowsFor(
+        targetIso,
+        onTasks ? undefined : id,
+        Math.min(minutesNeeded, 240),
+        snapshot,
+        zone,
+        language,
+        ctx.now,
+        ctx.profile,
+      )
+    : null;
+  const windowsFact = targetDay
+    ? { targetDay: { date: targetDay.date, weekday: targetDay.weekday, freeWindows: targetDay.windows } }
+    : {};
+  const rangesSaid = targetDay?.windows.map((w) => w.spokenRange).filter((r): r is string => Boolean(r)) ?? [];
+  const windowsSentence =
+    language !== 'he' || !targetDay
+      ? ''
+      : rangesSaid.length > 0
+        ? `ב${targetDay.weekday} פנוי ${rangesSaid.join(' ו')}`
+        : `ב${targetDay.weekday} אין חלון פנוי`;
+
   // 1. Which one, when the user named none of several that day.
   if (a.confirmedTarget !== true && row.when) {
     const day = dayOf(row.when, zone);
@@ -6196,9 +6379,11 @@ function reviewMove(
         needsAnswer: true,
         error: `Not moved: the user did not say which of ${options.length} ${kindWord} on that day they mean.`,
         options,
+        ...windowsFact,
         instruction:
-          'Do NOT pick one. Ask ONE short question naming them with their times ("את של עשר או של ארבע?" — in Hebrew say each `spoken` time). ' +
-          'When they answer, call the tool again with that id and confirmedTarget: true. Nothing was changed.',
+          'Do NOT pick one. Ask ONE short question naming them with their times ("את של עשר או של ארבע?" — in Hebrew say each `spoken` time)' +
+          (windowsSentence ? ` and, in the same breath, say what is free on the new day ("${windowsSentence}")` : '') +
+          '. When they answer, call the tool again with that id and confirmedTarget: true (and the hour they gave, with confirmedTime: true, if they gave one). Nothing was changed.',
       });
     }
   }
@@ -6210,15 +6395,37 @@ function reviewMove(
     const bareYes = request.trim().split(/\s+/).length <= 4 && /^\s*(כן|בטח|סבבה|יאללה|אוקיי|אוקי|נכון|בסדר|yes|yeah|ok|okay|sure)(?=[\s.,!?]|$)/i.test(request);
     if (!bareYes && !saidClock(clause) && !saidClock(request)) {
       const was = row.when && !Number.isNaN(Date.parse(row.when)) ? spokenOf(row.when).spoken : undefined;
+      const fromDay = Number.isFinite(rowStart) ? weekdayWord(language, zone, rowStart) : undefined;
+      const sameDayMove = Boolean(
+        targetDay && Number.isFinite(rowStart) && today(zone, rowStart) === targetDay.date,
+      );
+      const question =
+        language === 'he'
+          ? `להזיז את '${row.title}'` +
+            (sameDayMove ? (was ? ` מ${was}` : '') : `${fromDay ? ` מ${fromDay}` : ''}${was ? ` ב${was}` : ''}`) +
+            (targetDay && !sameDayMove ? ` ל${targetDay.weekday}` : '') +
+            `?${windowsSentence ? ` ${windowsSentence} —` : ''} לאיזו שעה?`
+          : undefined;
       return JSON.stringify({
         ok: false,
         needsAnswer: true,
         error: `Not moved: the user did not say at what time "${row.title}" should be. You may not choose an hour for them.`,
+        target: {
+          id: row.id,
+          title: row.title,
+          ...(row.when ? { currentStartsAt: row.when } : {}),
+          ...(was ? { currentSpoken: was } : {}),
+          ...(fromDay ? { currentWeekday: fromDay } : {}),
+        },
         ...(was ? { currentTimeSpoken: was } : {}),
+        ...windowsFact,
+        ...(question ? { question } : {}),
         instruction:
-          'Do NOT pick an hour. Ask ONE short question in Hebrew: at what time on the new day — or offer to keep the same time' +
-          (was ? ` ("באותה שעה, ${was}?")` : '') +
-          '. When they answer (an hour, or yes to the same time), call the tool again with that time and confirmedTime: true. Nothing was changed.',
+          'Do NOT pick an hour and do NOT call the tool again yet. Ask ONE short question that NAMES the entry you resolved (target.title, with its current time) — even when it is the only one — and offers the free windows on the new day' +
+          (question ? `, in Hebrew exactly like this: "${question}"` : ' (say each window as a time range, never invent one)') +
+          '. The user may also say "באותה שעה" (the same time' +
+          (was ? `, ${was}` : '') +
+          ') or name an hour. When they answer, call the tool again with that time and confirmedTime: true. If no window is free that day, say so and ask which other day or hour. Nothing was changed.',
       });
     }
   }
@@ -6439,21 +6646,21 @@ async function reviewProposedTime(
       : {}),
   };
 
+  const slotPrefs = availabilityPrefs(profile);
   const verdict = await reviewSchedule(
     proposed,
     known,
     timeZone,
     movingId,
     now,
-    profile
-      ? {
-          sleepStartHour: profile.sleepStartHour,
-          sleepEndHour: profile.sleepEndHour,
-          bufferMinutes: profile.bufferMinutes,
-        }
-      : undefined,
+    slotPrefs,
     args.confirmedTight === true,
   );
+  // The user wants this one at that time (more urgent, or "put it there") and
+  // she is preparing the whole plan, the clashing entry moved included: the
+  // overlap is the plan, not a reason to refuse. A clash that also makes a
+  // journey impossible is still refused below.
+  if (!verdict.ok && verdict.reason === 'clash' && !verdict.travel && args.confirmedClash === true) return null;
   if (verdict.ok) {
     if (!verdict.legs?.length) return null;
     // The booking goes through exactly as it would have; only what she hears
@@ -6572,6 +6779,42 @@ async function reviewProposedTime(
       )
     : null;
 
+  // A plain clash is not a question to put to the user step by step: the whole
+  // plan is worked out here — where the clashing entry can go — and handed over
+  // to be prepared in this same turn.
+  if (clashing && verdict.reason === 'clash') {
+    const suggestedMove = await suggestMoveFor(
+      clashing,
+      proposed,
+      known,
+      movingId,
+      timeZone,
+      now,
+      slotPrefs,
+      language,
+      verdict.durationMinutes,
+    );
+    return {
+      action: offer,
+      result: JSON.stringify({
+        ok: false,
+        error: `Not scheduled yet. ${because}`,
+        offeredCount: verdict.options.length,
+        ...(alternatives.length > 0 ? { alternatives } : {}),
+        ...(suggestedMove ? { suggestedMove } : {}),
+        ...(priorities ?? {}),
+        instruction: clashPlanInstruction(
+          proposed.title,
+          clashing.title,
+          alternatives,
+          suggestedMove,
+          action.tool,
+          priorities !== null,
+        ),
+      }),
+    };
+  }
+
   return {
     action: offer,
     result: JSON.stringify({
@@ -6581,14 +6824,177 @@ async function reviewProposedTime(
       ...(alternatives.length > 0 ? { alternatives } : {}),
       ...(priorities ?? {}),
       instruction:
-        (alternatives.length > 0
+        alternatives.length > 0
           ? `Say briefly why it does not work. ${ALTERNATIVES_ALOUD}`
-          : 'Say briefly why it does not work, and that nothing else is free — ask what they want to do.') +
-        (priorities
-          ? ' Also say, in one sentence, which of the two you would keep and which move, by priority and then flexibility (see priorities and recommendation) — as a recommendation, never as something you did.'
-          : ''),
+          : 'Say briefly why it does not work, and that nothing else is free — ask what they want to do.',
     }),
   };
+}
+
+/** Where a clashing entry can go: the slot nearest to where it is that fits it and the new entry. */
+interface SuggestedMove {
+  id: string;
+  title: string;
+  currentStartsAt: string;
+  currentSpoken?: string;
+  startsAt: string;
+  endsAt: string;
+  spoken?: string;
+  /** "today 14:00", "tomorrow 09:30" — for a reply that is not Hebrew. */
+  when: string;
+  sameDay: boolean;
+  /** The weekday it lands on, when that is not the same day. */
+  weekday?: string;
+  /** Exactly the arguments for the update_event that prepares the move. */
+  updateArguments: Record<string, unknown>;
+}
+
+/**
+ * Works out, in code, where the entry that is in the way should go so the new
+ * one can have its time: the nearest free slot of the same length that day,
+ * else the next day (findFreeSlots ranks by real closeness, so the same day
+ * wins while it has room). The new entry counts as busy — otherwise the
+ * suggestion could land on top of it — and each candidate is put through the
+ * same journey check any booking gets. Returns null when the week has no room.
+ */
+async function suggestMoveFor(
+  clashing: Snapshot['events'][number],
+  proposed: ProposedEvent,
+  known: KnownEvent[],
+  movingId: string | undefined,
+  zone: string,
+  now: number,
+  prefs: ReturnType<typeof availabilityPrefs>,
+  language: string,
+  newMinutes: number,
+): Promise<SuggestedMove | null> {
+  const start = Date.parse(clashing.startsAt);
+  if (!Number.isFinite(start)) return null;
+  const endRaw = clashing.endsAt ? Date.parse(clashing.endsAt) : Number.NaN;
+  const minutes = Number.isFinite(endRaw) && endRaw > start ? Math.round((endRaw - start) / 60_000) : 60;
+
+  const newStart = Date.parse(proposed.startsAt);
+  const others: KnownEvent[] = known.filter((e) => e.id !== clashing.id && e.id !== movingId);
+  others.push({
+    id: '__new',
+    title: proposed.title,
+    startsAt: proposed.startsAt,
+    endsAt: new Date(newStart + newMinutes * 60_000).toISOString(),
+    location: proposed.location ?? null,
+    locationLat: proposed.locationLat ?? null,
+    locationLng: proposed.locationLng ?? null,
+  });
+
+  // Candidates are looked for with half an hour of air around every entry (the
+  // questionnaire's buffer counts towards it): a slot touching an entry whose
+  // place is unknown would only be refused as "tight" when she prepares it.
+  const airMs = Math.max(0, UNKNOWN_PLACE_MINUTES - (prefs?.bufferMinutes ?? 0)) * 60_000;
+  const padded = others.map((e) => {
+    const s = Date.parse(e.startsAt);
+    const eRaw = e.endsAt ? Date.parse(e.endsAt) : Number.NaN;
+    const eEnd = Number.isFinite(eRaw) && eRaw > s ? eRaw : s + 60 * 60_000;
+    return Number.isFinite(s)
+      ? { ...e, startsAt: new Date(s - airMs).toISOString(), endsAt: new Date(eEnd + airMs).toISOString() }
+      : e;
+  });
+  const pool = findFreeSlots(clashing.startsAt, minutes, padded, zone, 12, now, prefs);
+  if (pool.length === 0) return null;
+  let pick: string | null = null;
+  for (const candidate of pool) {
+    const verdict = await reviewSchedule(
+      {
+        title: clashing.title,
+        startsAt: candidate,
+        endsAt: new Date(Date.parse(candidate) + minutes * 60_000).toISOString(),
+        location: clashing.location ?? null,
+        locationLat: clashing.locationLat ?? null,
+        locationLng: clashing.locationLng ?? null,
+      },
+      others,
+      zone,
+      undefined,
+      now,
+      prefs,
+      false,
+    );
+    if (verdict.ok) {
+      pick = candidate;
+      break;
+    }
+  }
+  // None passes the journey check: still the nearest free slot, said as a
+  // proposal — the user corrects it.
+  const startsAt = pick ?? pool[0]!;
+  const endsAt = new Date(Date.parse(startsAt) + minutes * 60_000).toISOString();
+  const sameDay = today(zone, Date.parse(startsAt)) === today(zone, start);
+  const was = spokenField(language, zone, clashing.startsAt).spoken;
+  return {
+    id: clashing.id,
+    title: clashing.title,
+    currentStartsAt: clashing.startsAt,
+    ...(was ? { currentSpoken: was } : {}),
+    startsAt,
+    endsAt,
+    ...spokenField(language, zone, startsAt),
+    when: localWhen(startsAt, zone, now),
+    sameDay,
+    ...(sameDay ? {} : { weekday: weekdayWord(language, zone, Date.parse(startsAt)) }),
+    updateArguments: {
+      id: clashing.id,
+      matchTitle: clashing.title,
+      startsAt,
+      endsAt,
+      confirmedTime: true,
+      // A fallback that sits tight against a neighbour of unknown place is part of
+      // the plan she says aloud; the user approves it, so it is not asked again.
+      ...(pick ? {} : { confirmedTight: true }),
+    },
+  };
+}
+
+/**
+ * What she is told on a clash: prepare the WHOLE plan now, say it in one
+ * sentence, ask once. No question about each step — the user corrects the plan
+ * ("לא, תעשי אחרת") if something does not suit them.
+ */
+function clashPlanInstruction(
+  newTitle: string,
+  oldTitle: string,
+  alternatives: Array<{ startsAt: string; spoken?: string }>,
+  move: SuggestedMove | null,
+  tool: string,
+  hasPriorities: boolean,
+): string {
+  const parts: string[] = [
+    'DO NOT ASK QUESTIONS ABOUT THIS ONE STEP AT A TIME. Prepare the whole plan on the approval card in THIS turn, say it in ONE sentence and ask once "לאשר הכל?". Do not ask which one gives way and do not ask where to put it: choose, prepare, and let the user correct you ("לא, תעשי אחרת") — then redo the plan their way, again in one go.',
+  ];
+  if (move) {
+    parts.push(
+      `PLAN A — when the user said "${newTitle}" is more urgent or more important, or wants it at that time, or said to move "${oldTitle}" (also when the recommendation favours the new one): ` +
+        `(1) call ${tool} again with the same arguments plus confirmedClash: true; ` +
+        `(2) call update_event with exactly suggestedMove.updateArguments (it moves "${oldTitle}" to ${move.spoken ?? move.when}${move.sameDay ? '' : `, ${move.when}`}); ` +
+        `(3) say ONE sentence for the whole plan, each time as its \`spoken\` word for word — "${newTitle} בשעה שביקשת, ו${oldTitle} עובר ל…. לאשר הכל?"${move.sameDay ? '' : ` — and name the day ("${move.weekday ?? ''}"), it is not the same day`}.`,
+    );
+  } else {
+    parts.push(`There is no free slot for "${oldTitle}" in the coming days, so it cannot be moved: use PLAN B only.`);
+  }
+  const alt = alternatives[0];
+  parts.push(
+    `PLAN B — the default when the user gave no priority, or said "${oldTitle}" stays: leave "${oldTitle}" alone and call ${tool} for "${newTitle}" at the nearest free time` +
+      (alt
+        ? ` (alternatives[0]: ${alt.spoken ?? alt.startsAt}, startsAt ${alt.startsAt}; keep its title, place and length)`
+        : ' (nothing is free this week: say so plainly and ask what to do)') +
+      `. Say ONE sentence — "${oldTitle} נשאר, ו${newTitle} ב…. לאשר?" — and wait for the answer.`,
+  );
+  if (hasPriorities) {
+    parts.push(
+      'Choosing between the plans when the user gave no priority: use `priorities` and `recommendation` — say in the same one sentence which of the two you would keep and which moves, by priority and then flexibility, as the plan you prepared (it still waits for their approval).',
+    );
+  }
+  parts.push(
+    'Change nothing the plan does not name and never invent entries. Everything waits on the approval card until the user approves it all. The other `alternatives` are on screen if the user prefers another time.',
+  );
+  return parts.join(' ');
 }
 
 /** Titles are compared as a person would hear them, not byte for byte. */

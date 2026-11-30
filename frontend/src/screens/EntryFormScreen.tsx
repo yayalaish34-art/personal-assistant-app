@@ -42,6 +42,7 @@ import {
   to12h,
 } from '../lib/tasks';
 import { findOverlapHits, type OverlapHit } from '../lib/overlap';
+import { newEntryDefaults } from '../lib/newEntry';
 import { projectContext } from '../lib/projects';
 import type { RootStackParamList } from '../navigation';
 import {
@@ -148,9 +149,12 @@ function reminderLabel(minutes: number | null): string {
 
 export default function EntryFormScreen() {
   const navigation = useNavigation<Nav>();
-  const { kind, id: editingId } = useRoute<Route>().params;
+  const { kind, id: editingId, date: startDay } = useRoute<Route>().params;
   const isTask = kind === 'task';
   const isEditing = Boolean(editingId);
+  // A new entry opens on the day it was made from, at the next round hour. An
+  // existing one is filled in from its row below, so these only seed the form.
+  const [fresh] = useState(() => (editingId ? null : newEntryDefaults(new Date(), startDay)));
 
   const [title, setTitle] = useState('');
   const [body, setBody] = useState('');
@@ -160,8 +164,8 @@ export default function EntryFormScreen() {
   /** Tasks only: when work on it begins. Left blank if there is none. */
   const [startDate, setStartDate] = useState('');
   const [startTime, setStartTime] = useState('');
-  const [date, setDate] = useState(toDateStr(new Date()));
-  const [time, setTime] = useState('');
+  const [date, setDate] = useState(fresh?.date ?? toDateStr(new Date()));
+  const [time, setTime] = useState(fresh?.time ?? '');
   /** Events only. Left blank on a new event, which then runs an hour. */
   const [endTime, setEndTime] = useState('');
   /** Events only. Where it is, as typed; blank is no place. */
@@ -381,7 +385,10 @@ export default function EntryFormScreen() {
         const startTime = time.trim() || '09:00';
         // Events are UTC instants; convert from the local date + time.
         const startsAt = toUtcIso(date.trim(), startTime);
-        const endsAt = toUtcIso(date.trim(), endTime.trim() || plusHour(startTime));
+        // An hour from 23:xx would wrap to the next morning, before its own
+        // start on the same date; it ends at 23:59 instead.
+        const defaultEnd = plusHour(startTime) < startTime ? '23:59' : plusHour(startTime);
+        const endsAt = toUtcIso(date.trim(), endTime.trim() || defaultEnd);
         if (new Date(endsAt) <= new Date(startsAt)) {
           Alert.alert(t('form.badEndTime'), t('form.badEndTimeBody'));
           setSaving(false);

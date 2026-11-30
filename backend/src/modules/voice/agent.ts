@@ -61,6 +61,7 @@ import {
   priorityFacts,
 } from './errands.js';
 import { LISTS_RULES, reviewListVsEvent, withRelatedGroceries } from './listlinks.js';
+import { bestNamed, clauseAbout, plausiblyNamed, saidWhen } from './request-words.js';
 import {
   CHECKLIST_ARG_SCHEMAS,
   CHECKLIST_RULES,
@@ -349,7 +350,7 @@ export const ACTION_TOOLS = [
     function: {
       name: 'create_task',
       description:
-        'Add a new task (something to do, with an optional due date). A task given a time that another open task or an event already holds is not added: you are told what is there, and you ask the user before trying again. Pass locationHint when the user tied the task to a place rather than a time ("כשאהיה בחיפה", "when I\'m near the office") — the device uses it to fire the reminder on geofence enter instead of a clock minute.',
+        'Add a new task (something to do, with an optional due date). Set dueAt ONLY when the user said a day or time for THIS task; otherwise omit it and ask "מתי להזכיר לך?" — never choose a time yourself (the server refuses it). A task given a time that another open task or an event already holds is not added: you are told what is there, and you ask the user before trying again. Pass locationHint when the user tied the task to a place rather than a time ("כשאהיה בחיפה", "when I\'m near the office") — the device uses it to fire the reminder on geofence enter instead of a clock minute.',
       parameters: {
         type: 'object',
         properties: {
@@ -412,7 +413,7 @@ export const ACTION_TOOLS = [
     type: 'function' as const,
     function: {
       name: 'delete_task',
-      description: 'Delete a task for good. Only when the user asks to remove, delete or cancel it — never because it was done; that is complete_task. Only when it is clear which task they mean; if more than one could fit, ask which first. More than two deletions in one request need the user\'s yes first; the app refuses them otherwise.',
+      description: 'Delete a task for good. Only when the user asks to remove, delete or cancel it — never because it was done; that is complete_task. The task\'s title must share a word with what the user said — the server refuses a task they did not name; then ask which one or use present_delete_picker. Only when it is clear which task they mean; if more than one could fit, ask which first. More than two deletions in one request need the user\'s yes first; the app refuses them otherwise.',
       parameters: {
         type: 'object',
         properties: {
@@ -2156,6 +2157,51 @@ const WHERE_TO_BUY_RULES = [
   '',
 ];
 
+/**
+ * The name as stored, made safe to put in a prompt. An account whose provider
+ * sent no name is stored under its e-mail address (see auth/providers), and a
+ * line break or a pile of text in a name is not a name: both come back empty.
+ */
+export function cleanUserName(raw: string | undefined): string | undefined {
+  const name = raw?.replace(/\s+/g, ' ').trim().slice(0, 60);
+  if (!name || name.includes('@') || /[<>{}[\]]/.test(name)) return undefined;
+  return name;
+}
+
+/** Common first names written in Latin letters and the Hebrew they are spelled with. */
+const HEBREW_NAMES: Record<string, string> = {
+  guy: 'גיא', dan: 'דן', dana: 'דנה', amit: 'עמית', noa: 'נועה', yael: 'יעל', omer: 'עומר', tal: 'טל',
+  ido: 'עידו', itay: 'איתי', oren: 'אורן', ron: 'רון', roni: 'רוני', michal: 'מיכל', shir: 'שיר', dor: 'דור',
+  nir: 'ניר', yossi: 'יוסי', avi: 'אבי', gal: 'גל', lior: 'ליאור', maya: 'מאיה', noam: 'נועם', or: 'אור',
+};
+
+/**
+ * How she is told to say the user's name.
+ *
+ * The name reaches the prompt exactly as the account holds it, and an English
+ * prompt with "Guy" in it, spoken in Hebrew, left the model to turn Latin
+ * letters into Hebrew by itself — it came out as "איגאל". So the Hebrew form is
+ * worked out here when it is certain, and otherwise she is told not to guess.
+ */
+export function nameRules(name: string | undefined, language: string): string[] {
+  if (!name) {
+    return ['The user\'s name is not known: do not use or invent one.'];
+  }
+  const latin = /^[\p{Script=Latin}\s'.-]+$/u.test(name);
+  if (language === 'he' && latin) {
+    const first = name.split(' ')[0]!.toLocaleLowerCase();
+    const known = HEBREW_NAMES[first];
+    return known
+      ? [
+          `THE USER'S NAME is ${known} (stored as "${name}"). In Hebrew say it exactly as ${known}. Never change it into any other name.`,
+        ]
+      : [
+          `THE USER'S NAME is "${name}", written in Latin letters. Say it exactly as it is written, or leave the name out. Never turn it into a Hebrew name you guess at, and never use a different name. If you want to use it in Hebrew, ask once how to say it ("איך להגיד את השם שלך בעברית?") and use what they answer.`,
+        ];
+  }
+  return [`THE USER'S NAME is "${name}". Use it exactly as written; never change it into another name.`];
+}
+
 export function buildSystemPrompt(input: {
   language: string;
   timezone: string;
@@ -2172,9 +2218,11 @@ export function buildSystemPrompt(input: {
     timeStyle: 'short',
   }).format(input.now);
 
+  const name = cleanUserName(input.userName);
   return [
-    `You are ${input.userName ? `${input.userName}'s` : 'the user’s'} personal assistant.`,
+    `You are ${name ? `${name}'s` : 'the user’s'} personal assistant.`,
     'You are a helpful, attentive personal assistant. Speak naturally, calmly and concretely.',
+    ...nameRules(name, input.language),
     '',
     'HOW YOU SPEAK:',
     `- ALWAYS answer in ${languageName}. This is the user's chosen language.`,
@@ -2467,6 +2515,14 @@ export function buildSystemPrompt(input: {
     '  ask them to approve. Never say it is done until it was approved.',
     '- Never pick a day or time the user did not give; ask. For a pattern ("3',
     '  workouts with rest days") propose days and times in words and ask first.',
+    '  A reminder or task with no time in the user\'s words ("remind me to call',
+    '  Dana") gets NO dueAt and no guessed hour: prepare the rest of the request,',
+    '  then ask once, briefly, "מתי להזכיר לך?". The server refuses a task whose',
+    '  time the user did not say.',
+    '- After preparing SEVERAL changes, say in short spoken words what you',
+    '  prepared, each with its time — "רופא שיניים בשלישי בעשר, חלב וביצים',
+    '  לקניות, תזכורת להתקשר לדנה, והפגישה עוברת לשישי" — then ask them to',
+    '  approve. Never just "prepared, approve on screen".',
     '- If a request is missing a time you cannot reasonably guess, ask one short question.',
     '- After acting, say what you did in one sentence.',
     '- For anything about their schedule, answer from the agenda below. Asked',
@@ -2936,6 +2992,14 @@ export async function executeToolCall(
     : null;
   if (wrongKind) return answered(wrongKind);
 
+  // A delete has to be of something the user named, and a task has to be at a
+  // time the user gave — both checked against their own words.
+  const said = input.request ?? (input.text || undefined);
+  const unnamed = outcome.action ? reviewDeleteTarget(outcome.action, input.snapshot, said) : null;
+  if (unnamed) return answered(unnamed);
+  const unasked = outcome.action ? reviewUnaskedTime(outcome.action, said) : null;
+  if (unasked) return answered(unasked);
+
   // A time that has already gone by is asked about first, before anything
   // else is said about it: a clash or a journey at a time that is over is
   // the wrong question to be asking.
@@ -2968,6 +3032,7 @@ export async function executeToolCall(
         input.timezone,
         input.now.getTime(),
         input.profile,
+        input.language,
       )
     : null;
   if (reviewed) {
@@ -5942,6 +6007,64 @@ function clockIn(zone: string, ms: number): string {
 const PAST_GRACE_MINUTES = 5;
 
 /**
+ * Stops a delete from landing on an entry the user did not name.
+ *
+ * The id and matchTitle only have to agree with EACH OTHER (collectAction), so a
+ * model that picks the wrong row and copies its title passes. "Cancel Friday's
+ * dinner" deleted an entry called "תקלה" that way. Here the row's title is held
+ * against the user's own words: at least one word of it has to be in what they
+ * said. A bare "yes" or "the second one" names nothing and is let through.
+ */
+function reviewDeleteTarget(action: VoiceAction, snapshot: Snapshot, request: string | undefined): string | null {
+  if (action.tool !== 'delete_task' && action.tool !== 'delete_event') return null;
+  if (!request?.trim()) return null;
+  const id = typeof action.arguments.id === 'string' ? action.arguments.id : '';
+  // Someone may name a meeting by its place ("the one in Haifa"), so that counts as its name.
+  const rows =
+    action.tool === 'delete_task'
+      ? snapshot.tasks.map((r) => ({ id: r.id, title: r.title, named: `${r.title} ${r.locationHint ?? ''}` }))
+      : snapshot.events.map((r) => ({ id: r.id, title: r.title, named: `${r.title} ${r.location ?? ''}` }));
+  const target = rows.find((r) => r.id === id);
+  if (!target || plausiblyNamed(request, target.named)) return null;
+
+  const closest = bestNamed(request, rows.filter((r) => r.id !== id).map((r) => ({ id: r.id, title: r.named })));
+  const better = closest ? rows.find((r) => r.id === closest.id) : undefined;
+  const kind = action.tool === 'delete_task' ? 'tasks' : 'events';
+  return JSON.stringify({
+    ok: false,
+    error: `Not deleted: "${target.title}" is not what the user named — none of its words are in what they said. Nothing was changed.`,
+    ...(better ? { didYouMean: { id: better.id, title: better.title } } : {}),
+    instruction: better
+      ? `Ask the user in one short sentence whether they meant "${better.title}". Delete nothing until they say yes; then call the delete tool for that id.`
+      : `Nothing on the agenda has the name the user said. Tell them so in one short sentence and call present_delete_picker with kind "${kind}" so they pick the right one on screen. Never delete the closest entry.`,
+  });
+}
+
+/**
+ * Stops a new task from being given a time the user never said.
+ *
+ * "...remind me to call Dana..." in the middle of a long request became a
+ * reminder at an hour she chose herself. The user's words are checked clause by
+ * clause — the time of the dentist is not the time of the call — and a task with
+ * a due time and no time in its own clause is not added: she is told to ask.
+ * Without a `request` (an older build) nothing is checked.
+ */
+function reviewUnaskedTime(action: VoiceAction, request: string | undefined): string | null {
+  if (action.tool !== 'create_task') return null;
+  if (typeof action.arguments.dueAt !== 'string' || !request?.trim()) return null;
+  const title = String(action.arguments.title ?? '');
+  if (saidWhen(clauseAbout(request, title))) return null;
+  return JSON.stringify({
+    ok: false,
+    needsAnswer: true,
+    error: `Not added: the user did not say when "${title}" should be. You may not choose a day or a time for them.`,
+    instruction:
+      'Do NOT pick a time. Prepare the other parts of the request first. Then ask ONCE, briefly, about this one — in Hebrew "מתי להזכיר לך?". ' +
+      'When they name a day or time, call create_task again with it. If they say it needs no time, call create_task again WITHOUT dueAt.',
+  });
+}
+
+/**
  * Stops an event or a timed task from being written at a time that is over.
  *
  * The model works the date out from words, and "Thursday at nine" said on
@@ -6063,6 +6186,10 @@ function reviewTaskTime(action: VoiceAction, snapshot: Snapshot, zone: string): 
   });
 }
 
+/** What she is told to do with `alternatives` on a clash: say them, do not just point at the screen. */
+const ALTERNATIVES_ALOUD =
+  'Then SAY the first two or three `alternatives` out loud as times the user can pick ("אפשר בעשר וחצי, או באחת") — in Hebrew say each `spoken` word for word, and name the day when it is not the same day as the request. They are also on screen, but never answer with only "other times are on screen".';
+
 /** Less spare than this between two meetings is said out loud as tight. */
 const TIGHT_SPARE_MINUTES = 15;
 
@@ -6076,9 +6203,9 @@ const TIGHT_SPARE_MINUTES = 15;
  *
  * The model is told the tool did not do what it asked for, in the same shape
  * as any other refusal, so its closing sentence says the meeting was not made
- * and why. What it must not do is describe the alternatives: those are on
- * screen as something to tap, and reading four times aloud is worse than
- * saying there are four.
+ * and why. The best two or three alternatives come back with their `spoken`
+ * words and she says them: they are on screen to tap, but a user who is
+ * listening has to hear them.
  */
 async function reviewProposedTime(
   action: VoiceAction,
@@ -6086,6 +6213,7 @@ async function reviewProposedTime(
   timeZone: string,
   now: number,
   profile?: Profile,
+  language = 'en',
 ): Promise<{ action: VoiceAction; result: string } | null> {
   if (action.tool !== 'create_event' && action.tool !== 'update_event') return null;
 
@@ -6177,6 +6305,14 @@ async function reviewProposedTime(
     };
   }
 
+  // The same times the screen shows, with the words to say them: a user in the
+  // car hears "ten thirty, or two" — "other times are on screen" tells them nothing.
+  const alternatives = verdict.options.slice(0, 3).map((iso) => ({
+    startsAt: iso,
+    when: localWhen(iso, timeZone, now),
+    ...spokenField(language, timeZone, iso),
+  }));
+
   const offer: VoiceAction = {
     tool: 'offer_times',
     arguments: {
@@ -6210,10 +6346,11 @@ async function reviewProposedTime(
         needsConfirmation: true,
         error: `Not scheduled yet: ${gap}, and ${where}, so the journey between them cannot be worked out.`,
         offeredCount: verdict.options.length,
+        ...(alternatives.length > 0 ? { alternatives } : {}),
         instruction:
-          `Do not book it on your own. Tell the user in one sentence that ${gap} and that you do not know how far apart they are, then ask: book it anyway, or take one of the roomier times on screen? ` +
+          `Do not book it on your own. Tell the user in one sentence that ${gap} and that you do not know how far apart they are, then ask: book it anyway, or take one of the roomier times? ` +
           'Only if they clearly say to book it anyway, call the same tool again with the same arguments plus confirmedTight: true. ' +
-          (verdict.options.length > 0 ? 'Do NOT read the other times out — they are on screen.' : 'Nothing roomier is free that day.'),
+          (alternatives.length > 0 ? ALTERNATIVES_ALOUD : 'Nothing roomier is free that day.'),
       }),
     };
   }
@@ -6256,10 +6393,11 @@ async function reviewProposedTime(
       ok: false,
       error: `Not scheduled. ${because}`,
       offeredCount: verdict.options.length,
+      ...(alternatives.length > 0 ? { alternatives } : {}),
       ...(priorities ?? {}),
       instruction:
-        (verdict.options.length > 0
-          ? 'Say briefly why it does not work and that other times are on screen to choose from. Do NOT read the times out.'
+        (alternatives.length > 0
+          ? `Say briefly why it does not work. ${ALTERNATIVES_ALOUD}`
           : 'Say briefly why it does not work, and that nothing else is free — ask what they want to do.') +
         (priorities
           ? ' Also say, in one sentence, which of the two you would keep and which move, by priority and then flexibility (see priorities and recommendation) — as a recommendation, never as something you did.'

@@ -1,5 +1,13 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
-import { ScrollView, View, Text, StyleSheet, Modal, useWindowDimensions } from 'react-native';
+import {
+  Alert,
+  ScrollView,
+  View,
+  Text,
+  StyleSheet,
+  Modal,
+  useWindowDimensions,
+} from 'react-native';
 import { useFocusEffect, useNavigation } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import * as Haptics from 'expo-haptics';
@@ -36,6 +44,8 @@ import {
 
 import { Screen, GreetingHeader, SweepText } from '../components/ui';
 import { PriorityDot } from '../components/PriorityDot';
+import { TaskTick } from '../components/TaskTick';
+import { AddEntryButton } from '../components/AddEntryButton';
 import { Entrance, Pressable, PopIn, CountUp, animateLayout } from '../components/motion';
 import { api } from '../lib/api';
 import { storage } from '../lib/storage';
@@ -694,6 +704,7 @@ function SuggestedCard({
   when,
   overdue = false,
   onOpen,
+  onToggle,
 }: {
   item: AgendaItem;
   tone: (typeof AURA_CYCLE)[number];
@@ -701,7 +712,10 @@ function SuggestedCard({
   /** A task whose time today has passed and that is still not done. */
   overdue?: boolean;
   onOpen: () => void;
+  /** Ticks or unticks a task. Events have no tick. */
+  onToggle: () => void;
 }) {
+  const done = item.kind === 'task' && Boolean(item.isDone);
   const start = { textAlign: alignStart() } as const;
   const Mark = rowIcon(item);
   const Chevron = isRTL() ? ChevronLeft : ChevronRight;
@@ -714,10 +728,13 @@ function SuggestedCard({
       onPress={onOpen}
       style={styles.card}
       accessibilityRole="button"
-      accessibilityLabel={`${item.title}${said ? `, ${said}` : ''}`}
+      accessibilityLabel={`${item.title}${said ? `, ${said}` : ''}${done ? `, ${t('today.status.done')}` : ''}`}
     >
-      <Mark color={AURA[tone].ink} size={22} strokeWidth={2} />
-      <Text style={[styles.cardTitle, start]} numberOfLines={2}>
+      <View style={styles.cardTop}>
+        <Mark color={AURA[tone].ink} size={22} strokeWidth={2} />
+        {item.kind === 'task' ? <TaskTick done={done} onToggle={onToggle} /> : null}
+      </View>
+      <Text style={[styles.cardTitle, done && styles.cardTitleDone, start]} numberOfLines={2}>
         {item.title}
       </Text>
       <View style={styles.cardFoot}>
@@ -725,7 +742,7 @@ function SuggestedCard({
           {late ? <Text style={styles.cardLate}>{`${late} · `}</Text> : null}
           {when}
         </Text>
-        {item.kind === 'task' && !item.isDone ? <PriorityDot priority={item.priority} /> : null}
+        {item.kind === 'task' && !done ? <PriorityDot priority={item.priority} /> : null}
         <Chevron color={colors.textMuted} size={15} strokeWidth={2.2} />
       </View>
     </Pressable>
@@ -840,6 +857,13 @@ export default function TodayScreen() {
 
   const today = toDateStr(now);
 
+  /**
+   * Tasks ticked a moment ago. A done task leaves "Suggested next", so without
+   * this the card would vanish the instant it is ticked; it stays, shown done,
+   * for a beat, and then the next thing moves up into its place.
+   */
+  const [lingering, setLingering] = useState<ReadonlySet<string>>(new Set());
+
   const days = useMemo(() => {
     const base = new Date(`${today}T00:00:00`);
     return Array.from({ length: WEEK }, (_, i) => {
@@ -913,14 +937,16 @@ export default function TodayScreen() {
     };
     const byTime = (a: AgendaItem, b: AgendaItem) =>
       (a.time || '99:99').localeCompare(b.time || '99:99');
-    const open = items.filter((i) => statusOf(i, now) !== 'done');
+    const open = items.filter(
+      (i) => statusOf(i, now) !== 'done' || (i.kind === 'task' && lingering.has(i.id)),
+    );
     const ahead = open.filter((i) => !isLate(i)).sort(byTime);
     const late = open.filter(isLate).sort(byTime);
     return [
       ...ahead.map((item) => ({ item, overdue: false })),
       ...late.map((item) => ({ item, overdue: true })),
     ].slice(0, SUGGESTED);
-  }, [items, now, nowTime]);
+  }, [items, now, nowTime, lingering]);
 
   /** What is on right now, for the foot. */
   const current = useMemo(
@@ -936,6 +962,38 @@ export default function TodayScreen() {
         .sort((a, b) => a.time.localeCompare(b.time)),
     [items, nowTime],
   );
+
+  /**
+   * Ticks a task done, or takes the tick back — the person's own action on
+   * their own data, so it goes straight through with no approval card. The card
+   * and the progress card flip at once; a failed write puts them back.
+   */
+  const toggleTask = async (item: AgendaItem) => {
+    if (item.kind !== 'task') return;
+    const isDone = !item.isDone;
+    const set = (value: boolean) =>
+      setItems((prev) =>
+        prev.map((r) => (r.kind === 'task' && r.id === item.id ? { ...r, isDone: value } : r)),
+      );
+    set(isDone);
+    if (isDone) {
+      setLingering((prev) => new Set(prev).add(item.id));
+      setTimeout(() => {
+        animateLayout();
+        setLingering((prev) => {
+          const next = new Set(prev);
+          next.delete(item.id);
+          return next;
+        });
+      }, 1100);
+    }
+    try {
+      await api.updateTask(item.id, { isDone });
+    } catch (err) {
+      set(!isDone);
+      Alert.alert(t('common.error'), (err as Error).message);
+    }
+  };
 
   const openItem = (item: AgendaItem) =>
     navigation.navigate('EntryForm', { kind: item.kind, id: item.id });
@@ -1051,6 +1109,7 @@ export default function TodayScreen() {
             <Text style={[styles.listTitle, start]} numberOfLines={1}>
               {t('home.suggested')}
             </Text>
+            <AddEntryButton size={34} />
             <Pressable
               onPress={goToCalendar}
               hitSlop={10}
@@ -1084,6 +1143,7 @@ export default function TodayScreen() {
                   when={item.time ? ltr(to12h(item.time)) : t('tasks.noDue')}
                   overdue={overdue}
                   onOpen={() => openItem(item)}
+                  onToggle={() => toggleTask(item)}
                 />
               </Entrance>
             ))}
@@ -1399,6 +1459,8 @@ const styles = themed(() =>
       gap: 6,
       justifyContent: 'space-between',
     },
+    cardTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+    cardTitleDone: { textDecorationLine: 'line-through', color: NIGHT.sub },
     cardTitle: { fontSize: 14, ...font(700), color: NIGHT.ink, letterSpacing: -0.2, lineHeight: 18 },
     cardFoot: { flexDirection: 'row', alignItems: 'center', gap: 6 },
     cardWhen: { flex: 1, fontSize: 12, ...font(500), color: NIGHT.sub },

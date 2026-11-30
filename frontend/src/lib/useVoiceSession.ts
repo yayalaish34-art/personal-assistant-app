@@ -5,14 +5,30 @@ import * as Haptics from 'expo-haptics';
 import { api, uuid } from './api';
 import { formatMoney } from './currency';
 import { storage } from './storage';
-import { isClearNo, isClearYes } from './deleteGuard';
+import { isClearYes } from './deleteGuard';
 import { LiveSession } from './geminiLive';
 import { t, locale, getVoiceLanguage } from './i18n';
 import { requestLocationPermission, startLocationTracking, stopLocationTracking } from './location';
 import { isLikelyNoise } from './noiseFilter';
 import { requestMicrophone } from './permissions';
 import { linesFromSaved, linesToSave } from './savedLines';
-import { actionsOf, describeChanges, heldResult, WRITE_TOOLS, type KnownEntry, type PendingItem } from './pendingChanges';
+import {
+  actionsOf,
+  answerStep,
+  askAboutLine,
+  describeChanges,
+  extendWalk,
+  heldResult,
+  itemLabel,
+  planApprovalWalk,
+  readStepAnswer,
+  walkCurrent,
+  WRITE_TOOLS,
+  type ApprovalWalk,
+  type KnownEntry,
+  type PendingItem,
+  type StepAnswer,
+} from './pendingChanges';
 import {
   callsForTurn,
   callTitle,
@@ -182,6 +198,14 @@ export interface ApprovalData {
   /** Keys of the rows still ticked. */
   selected: string[];
   status: 'waiting' | 'approved' | 'cancelled';
+  /**
+   * The row she is asking about right now, when the card is gone through one
+   * change at a time (more than one distinct change on it). Highlighted.
+   */
+  current?: string;
+  /** Which question that is, and out of how many: "2 of 3". */
+  step?: number;
+  total?: number;
 }
 
 /** How long a spoken answer has to stop growing before the app reads it. */
@@ -314,7 +338,8 @@ export function useVoiceSession(options: {
   /** `hush`, for the handlers above where it is declared. */
   const hushRef = useRef<() => void>(() => undefined);
   /** Puts changes on the approval card; set further down, used by `runTool`. */
-  const holdRef = useRef<(writes: VoiceAction[]) => Promise<void>>(async () => undefined);
+  /** Resolves to how many distinct changes the card now holds. */
+  const holdRef = useRef<(writes: VoiceAction[]) => Promise<number>>(async () => 0);
   /** When each spoken utterance was first heard, to tell an answer from what came before the card. */
   const heardAtRef = useRef(new Map<string, number>());
   const answerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -328,6 +353,17 @@ export function useVoiceSession(options: {
   );
   /** The approval card of the request being answered, while it waits. */
   const approvalRef = useRef<{ lineId: string; turn: string } | null>(null);
+  /**
+   * A card with several distinct changes is answered one change at a time.
+   * `askedAt` is when the current question was handed to her; `spoke` turns
+   * true once she has started talking after that, so a yes the user said
+   * before she asked is never taken for the answer.
+   */
+  const walkRef = useRef<{ lineId: string; walk: ApprovalWalk; askedAt: number; spoke: boolean } | null>(null);
+  /** Spoken utterances already used as an answer; a transcript that grows later is not a second one. */
+  const usedAnswersRef = useRef(new Set<string>());
+  /** Moves the walk one answer on; set further down, used by the tick handler. */
+  const stepWalkRef = useRef<(lineId: string, answer: StepAnswer) => void>(() => undefined);
   /**
    * The user is working the screen — ticking, tapping a button. She may
    * finish what she was saying, but the mic stops listening, so the room
@@ -585,8 +621,8 @@ export function useVoiceSession(options: {
       const writes = actions.filter((a) => WRITE_TOOLS.has(a.tool));
       await present(actions.filter((a) => !WRITE_TOOLS.has(a.tool)));
       if (writes.length === 0) return result;
-      await holdRef.current(writes);
-      return heldResult(result);
+      const rows = await holdRef.current(writes);
+      return heldResult(result, rows);
     },
     [present, setPhase],
   );
@@ -717,7 +753,9 @@ export function useVoiceSession(options: {
               if (!doneRef.current) spoken('assistant', `a${runId}:${n}`, text, phase !== 'open');
             },
             onPhase: (phase) => {
-              if (!doneRef.current) setPhase(phase);
+              if (doneRef.current) return;
+              if (phase === 'speaking' && walkRef.current) walkRef.current.spoke = true;
+              setPhase(phase);
             },
             onToolCall: (name, args) => runToolRef.current(name, args),
             onDeleteHeld: (titles) => {
@@ -1105,7 +1143,7 @@ export function useVoiceSession(options: {
   );
 
   /** Changes from one request gather on one card, ticked, waiting. */
-  holdRef.current = async (writes: VoiceAction[]) => {
+  holdRef.current = async (writes: VoiceAction[]): Promise<number> => {
     const tag = locale();
     // The entries these changes touch, as the phone holds them, so a deletion
     // or a move shows the day and time of what it is about to change — not
@@ -1138,7 +1176,7 @@ export function useVoiceSession(options: {
     }
     // A series of events is one row, however many occurrences it has.
     const items = describeChanges(writes, uuid, t, tag, known, money);
-    if (items.length === 0) return;
+    if (items.length === 0) return 0;
     // On the record as "waiting", so "was it saved?" has a true answer while
     // the card is still open.
     void logChanges(items, 'waiting');
@@ -1146,12 +1184,19 @@ export function useVoiceSession(options: {
     const open = approvalRef.current;
     const openLine = open ? linesRef.current.find((l) => l.id === open.lineId) : undefined;
     if (open && open.turn === turn && openLine?.approval?.status === 'waiting') {
+      // A card already being gone through takes the new rows into the walk.
+      const walking = walkRef.current?.lineId === open.lineId ? walkRef.current : null;
+      if (walking) {
+        walking.walk = extendWalk(walking.walk, items);
+        const total = walking.walk.order.length;
+        setApproval(open.lineId, (a) => ({ ...a, total }));
+      }
       setApproval(open.lineId, (a) => ({
         ...a,
         items: [...a.items, ...items],
         selected: [...a.selected, ...items.map((i) => i.key)],
       }));
-      return;
+      return (openLine?.approval?.items.length ?? 0) + items.length;
     }
     const lineId = uuid();
     approvalRef.current = { lineId, turn };
@@ -1165,18 +1210,27 @@ export function useVoiceSession(options: {
         approval: { items, selected: items.map((i) => i.key), status: 'waiting' },
       },
     ]);
+    return items.length;
   };
 
   /** Writes the ticked rows. Returns what was saved and what was left out. */
   const approveLine = useCallback(
-    async (lineId: string): Promise<{ saved: string[]; skipped: string[] } | null> => {
+    async (lineId: string, only?: string[]): Promise<{ saved: string[]; skipped: string[] } | null> => {
       const line = linesRef.current.find((l) => l.id === lineId);
       const approval = line?.approval;
       if (!approval || approval.status !== 'waiting' || line.restored) return null;
-      const chosen = approval.items.filter((i) => approval.selected.includes(i.key));
-      const skipped = approval.items.filter((i) => !approval.selected.includes(i.key));
-      setApproval(lineId, (a) => ({ ...a, status: chosen.length > 0 ? 'approved' : 'cancelled' }));
+      // `only`: the rows the one-by-one answers left ticked, not yet drawn on screen.
+      const keep = only ?? approval.selected;
+      const chosen = approval.items.filter((i) => keep.includes(i.key));
+      const skipped = approval.items.filter((i) => !keep.includes(i.key));
+      setApproval(lineId, (a) => ({
+        ...a,
+        selected: keep,
+        status: chosen.length > 0 ? 'approved' : 'cancelled',
+        current: undefined,
+      }));
       if (approvalRef.current?.lineId === lineId) approvalRef.current = null;
+      if (walkRef.current?.lineId === lineId) walkRef.current = null;
       // The record: ticked rows are saved, unticked rows are not.
       if (chosen.length > 0) void settleChanges(chosen.map((i) => i.key), 'approved');
       if (skipped.length > 0) void settleChanges(skipped.map((i) => i.key), 'cancelled');
@@ -1187,8 +1241,7 @@ export function useVoiceSession(options: {
         onChangedRef.current?.();
         refreshAgenda();
       }
-      const label = (i: PendingItem) => `${i.verb}: ${i.title}${i.detail ? ` (${i.detail})` : ''}`;
-      return { saved: chosen.map(label), skipped: skipped.map(label) };
+      return { saved: chosen.map(itemLabel), skipped: skipped.map(itemLabel) };
     },
     [refreshAgenda, setApproval, tally],
   );
@@ -1198,8 +1251,9 @@ export function useVoiceSession(options: {
       const line = linesRef.current.find((l) => l.id === lineId);
       if (!line?.approval || line.approval.status !== 'waiting' || line.restored) return false;
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-      setApproval(lineId, (a) => ({ ...a, status: 'cancelled' }));
+      setApproval(lineId, (a) => ({ ...a, status: 'cancelled', current: undefined }));
       if (approvalRef.current?.lineId === lineId) approvalRef.current = null;
+      if (walkRef.current?.lineId === lineId) walkRef.current = null;
       void settleChanges(line.approval.items.map((i) => i.key), 'cancelled');
       return true;
     },
@@ -1244,6 +1298,12 @@ export function useVoiceSession(options: {
       const line = linesRef.current.find((l) => l.id === lineId);
       if (!line?.approval || line.approval.status !== 'waiting' || line.restored) return;
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      // Unticking the row being asked about is a no to it: on to the next one.
+      const walking = walkRef.current?.lineId === lineId ? walkRef.current : null;
+      if (walking && walkCurrent(walking.walk)?.key === key && line.approval.selected.includes(key)) {
+        stepWalkRef.current(lineId, 'no');
+        return;
+      }
       setApproval(lineId, (a) => ({
         ...a,
         selected: a.selected.includes(key) ? a.selected.filter((k) => k !== key) : [...a.selected, key],
@@ -1277,6 +1337,83 @@ export function useVoiceSession(options: {
           instruction: 'Nothing was saved. Ask briefly what to change.',
         });
 
+  /** Starts going through a card one change at a time: marks the first and has her ask about it. */
+  const beginWalk = (card: Line, walk: ApprovalWalk) => {
+    const approval = card.approval;
+    const first = walkCurrent(walk);
+    const item = approval?.items.find((i) => i.key === first?.key);
+    if (!approval || !first || !item) return;
+    walkRef.current = { lineId: card.id, walk, askedAt: Date.now(), spoke: false };
+    setApproval(card.id, (a) => ({ ...a, current: first.key, step: 1, total: walk.order.length }));
+    sessionRef.current?.sendContext(
+      askAboutLine(
+        item,
+        1,
+        walk.order.length,
+        first.destructive,
+        "Several separate changes are waiting on the user's screen and nothing is saved. The app now goes through them one at a time; the user's last words were NOT an answer to any particular change.",
+      ),
+    );
+  };
+
+  /**
+   * One answer to the change being asked about: yes keeps it, no drops it, and
+   * on to the next. When none is left the ticked ones are saved — the same path
+   * as the Approve button — and she is told what was and was not saved.
+   */
+  stepWalkRef.current = (lineId: string, answer: StepAnswer) => {
+    const w = walkRef.current;
+    const approval = linesRef.current.find((l) => l.id === lineId)?.approval;
+    if (!w || w.lineId !== lineId || !approval || approval.status !== 'waiting') return;
+    const sel = approval.selected;
+    const here = walkCurrent(answerStep(w.walk, 'unclear', sel).walk);
+    const r = answerStep(w.walk, answer, sel);
+    if (answer === 'unclear' && here) return;
+    const said = here ? approval.items.find((i) => i.key === here.key) : undefined;
+
+    if (r.finished) {
+      // Not walked again, and no second answer can reach it while it saves.
+      walkRef.current = null;
+      void (async () => {
+        const done = await approveLine(lineId, r.selected);
+        if (!done) return;
+        const result = answerText(done, done.saved.length > 0);
+        lastVoiceAnswerRef.current = { at: Date.now(), result };
+        sessionRef.current?.sendContext(
+          done.saved.length > 0
+            ? `[APP] The user went through the changes one by one. The app saved: ${done.saved.join('; ')}.` +
+                (done.skipped.length > 0 ? ` NOT saved (the user said no or unticked): ${done.skipped.join('; ')}.` : '') +
+                ' Confirm in a few words what was saved and what was not. Do not call confirm_changes.'
+            : '[APP] The user said no to every change; nothing was saved. Ask briefly what to change. Do not call confirm_changes.',
+        );
+      })();
+      return;
+    }
+
+    const next = walkCurrent(r.walk);
+    const nextItem = next ? approval.items.find((i) => i.key === next.key) : undefined;
+    if (!next || !nextItem) return;
+    w.walk = r.walk;
+    w.askedAt = Date.now();
+    w.spoke = false;
+    setApproval(lineId, (a) => ({
+      ...a,
+      selected: r.selected,
+      current: next.key,
+      step: r.walk.index + 1,
+      total: r.walk.order.length,
+    }));
+    sessionRef.current?.sendContext(
+      askAboutLine(
+        nextItem,
+        r.walk.index + 1,
+        r.walk.order.length,
+        next.destructive,
+        said ? `The user ${answer === 'yes' ? 'approved' : 'dropped'} "${itemLabel(said)}".` : 'The previous change is settled.',
+      ),
+    );
+  };
+
   /**
    * The user's spoken answer to the card, read by the app itself.
    *
@@ -1298,9 +1435,31 @@ export function useVoiceSession(options: {
       const startedAt = heardAtRef.current.get(key) ?? Date.now();
       if (!card || (card.at ?? 0) > startedAt) return;
       if (text.trim().split(/\s+/).length > 6) return;
-      const yes = isClearYes(text);
-      const no = !yes && isClearNo(text);
+      const answer = readStepAnswer(text);
+      const yes = answer === 'yes';
+      const no = answer === 'no';
       if (!yes && !no) return;
+      if (usedAnswersRef.current.has(key)) return;
+
+      // More than one distinct change on the card: a spoken answer never
+      // approves the card. The first one starts the walk (and decides nothing);
+      // after that each answer is for the one change being asked about.
+      const approval = card.approval!;
+      const walking = walkRef.current?.lineId === card.id ? walkRef.current : null;
+      if (walking) {
+        // Only words said after she asked, and after she began to ask.
+        if (!walking.spoke || startedAt < walking.askedAt) return;
+        usedAnswersRef.current.add(key);
+        stepWalkRef.current(card.id, yes ? 'yes' : 'no');
+        return;
+      }
+      const plan = planApprovalWalk(approval.items, approval.selected);
+      if (plan) {
+        usedAnswersRef.current.add(key);
+        beginWalk(card, plan);
+        return;
+      }
+
       void (async () => {
         const done = yes ? await approveLine(card.id) : cancelLine(card.id) ? null : undefined;
         if (done === undefined || (yes && !done)) return;
@@ -1323,6 +1482,17 @@ export function useVoiceSession(options: {
     if (recent && Date.now() - recent.at < 20_000) return recent.result;
     const card = waitingCard();
     if (!card) return JSON.stringify({ ok: false, error: 'Nothing is waiting for approval.' });
+    // Several distinct changes: her yes or no is never for the whole card.
+    // The app asks about them one at a time and saves what was approved.
+    if (walkRef.current?.lineId === card.id || planApprovalWalk(card.approval!.items, card.approval!.selected)) {
+      return JSON.stringify({
+        ok: false,
+        error: 'Not saved: several changes are waiting and each one needs its own answer.',
+        instruction:
+          'Do not call confirm_changes. The app goes through the changes one at a time and tells you which one to ask about. ' +
+          'Until it does, say briefly that you will go through them one by one, or that they can tap Approve.',
+      });
+    }
     if (!approve) {
       cancelLine(card.id);
       return answerText(null, false);
@@ -1437,6 +1607,8 @@ export function useVoiceSession(options: {
     ledgerRef.current = emptyLedger();
     liveLinesRef.current = new Map();
     breakdownRef.current = { turn: '', lineId: null, items: [] };
+    walkRef.current = null;
+    usedAnswersRef.current = new Set();
     setLines([]);
     setUndoable([]);
     void clearConversation();

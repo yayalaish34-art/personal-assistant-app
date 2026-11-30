@@ -57,7 +57,8 @@ export type RootStackParamList = {
   Tabs: undefined;
   // 'task' → a task, 'event' → a calendar entry. Two separate resources.
   // With an `id` the form edits that row instead of creating a new one.
-  EntryForm: { kind: 'task' | 'event'; id?: string };
+  /** No `id`: a new entry, opening on `date` (local YYYY-MM-DD) or today. */
+  EntryForm: { kind: 'task' | 'event'; id?: string; date?: string };
   Assistant: undefined;
   // Settings lost its tab to Finance, but nothing else can change the
   // language or the sleep hours the assistant schedules around, so it stays

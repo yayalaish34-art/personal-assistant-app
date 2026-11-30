@@ -459,6 +459,7 @@ export const he: Dict = {
   'pending.owedToYou': 'חייבים לך',
   'pending.youOwe': 'אתה חייב',
   'pending.settleDebt': 'סגירת חוב',
+  'pending.asking': 'שואלים עכשיו: שינוי {{n}} מתוך {{total}}',
   'voice.notConfigured':
     'עוד לא הוגדרתי בשרת — מפתח ה-API חסר או נדחה. ברגע שזה יסודר אני חוזרת.',
   'voice.drawing': 'מציירת…',
@@ -986,4 +987,14 @@ export const he: Dict = {
   'workblocks.count': '{{count}} בלוקים',
   'workblocks.hours': '{{count}} ש׳',
   'workblocks.min': '{{count}} דק׳',
+
+  // יצירת אירוע או משימה ידנית: כפתור ה"+" ומה שהוא שואל
+  'add.button': 'הוספה',
+  'add.title': 'מה להוסיף?',
+  'add.event': 'אירוע',
+  'add.eventHint': 'פגישה או כל דבר בשעה קבועה',
+  'add.task': 'משימה',
+  'add.taskHint': 'משהו לעשות, עם תאריך או בלי',
+  'task.markDone': 'סמן כבוצעה',
+  'task.markUndone': 'החזר לפתוחה',
 };

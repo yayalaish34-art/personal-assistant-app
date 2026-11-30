@@ -470,6 +470,7 @@ export const en = {
   'pending.owedToYou': 'Owed to you',
   'pending.youOwe': 'You owe',
   'pending.settleDebt': 'Settle debt',
+  'pending.asking': 'Asking now: change {{n}} of {{total}}',
   'voice.notConfigured':
     'I’m not set up on the server yet — my API key is missing or rejected. Once that’s fixed I’ll be right back.',
   'voice.drawing': 'Drawing…',
@@ -999,4 +1000,14 @@ export const en = {
   'workblocks.count': '{{count}} blocks',
   'workblocks.hours': '{{count}}h',
   'workblocks.min': '{{count}} min',
+
+  // Making an event or task by hand: the "+" and what it asks
+  'add.button': 'Add',
+  'add.title': 'What do you want to add?',
+  'add.event': 'Event',
+  'add.eventHint': 'A meeting or anything at a set time',
+  'add.task': 'Task',
+  'add.taskHint': 'Something to get done, with or without a date',
+  'task.markDone': 'Mark as done',
+  'task.markUndone': 'Mark as not done',
 };

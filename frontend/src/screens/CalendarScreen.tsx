@@ -40,6 +40,8 @@ import { navigationUrls } from '../lib/places';
 import { askSeriesScope } from '../lib/seriesUi';
 import { layoutDay, visualMinutes } from '../lib/dayLayout';
 import { PriorityDot } from '../components/PriorityDot';
+import { TaskTick } from '../components/TaskTick';
+import { AddEntryButton } from '../components/AddEntryButton';
 import { storage } from '../lib/storage';
 import {
   statusOf,
@@ -242,11 +244,14 @@ function EntryRow({
   meta,
   onOpen,
   onDelete,
+  onToggle,
 }: {
   item: AgendaItem;
   meta?: string;
   onOpen: () => void;
   onDelete: () => void;
+  /** Ticks or unticks a task. */
+  onToggle: () => void;
 }) {
   const done = statusOf(item) === 'done';
   const Icon = entryIcon(item, done);
@@ -288,7 +293,11 @@ function EntryRow({
           <Navigation color={NIGHT.blue[1]} size={19} strokeWidth={2} />
         </Pressable>
       ) : null}
-      <Icon color={colors.textMuted} size={21} strokeWidth={1.7} />
+      {item.kind === 'task' ? (
+        <TaskTick done={done} onToggle={onToggle} />
+      ) : (
+        <Icon color={colors.textMuted} size={21} strokeWidth={1.7} />
+      )}
     </Pressable>
   );
 }
@@ -400,6 +409,27 @@ export default function CalendarScreen() {
   const openItem = (item: AgendaItem) =>
     navigation.navigate('EntryForm', { kind: item.kind, id: item.id });
 
+  /**
+   * Ticks a task done, or takes the tick back. The person's own action on their
+   * own data, so it goes straight through (no approval card). The row flips at
+   * once and flips back if the write fails.
+   */
+  const toggleTask = async (item: AgendaItem) => {
+    if (item.kind !== 'task') return;
+    const isDone = !item.isDone;
+    const set = (value: boolean) =>
+      setItems((prev) =>
+        prev.map((r) => (r.kind === 'task' && r.id === item.id ? { ...r, isDone: value } : r)),
+      );
+    set(isDone);
+    try {
+      await api.updateTask(item.id, { isDone });
+    } catch (err) {
+      set(!isDone);
+      Alert.alert(t('common.error'), (err as Error).message);
+    }
+  };
+
   const confirmDelete = (item: AgendaItem) => {
     // A repeating event: which of them is the question, and the confirmation.
     if (item.kind === 'event' && item.repeats) {
@@ -503,6 +533,7 @@ export default function CalendarScreen() {
       <Entrance delay={40}>
         <View style={styles.headlineRow}>
           <Text style={styles.headline}>{t('tab.calendar')}</Text>
+          <AddEntryButton day={selectedStr} />
           <Pressable
             onPress={() => {
               Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
@@ -724,7 +755,9 @@ export default function CalendarScreen() {
                       ) : null}
                       {/* The kind's icon is the first thing to go when a block
                           is only a column wide: the title needs the room. */}
-                      {columns < 3 ? (
+                      {item.kind === 'task' ? (
+                        <TaskTick done={done} onToggle={() => toggleTask(item)} />
+                      ) : columns < 3 ? (
                         <Icon
                           color={done ? colors.textMuted : aura.ink}
                           size={20}
@@ -756,6 +789,7 @@ export default function CalendarScreen() {
                   })}${item.time ? ` · ${ltr(to12h(item.time))}` : ''}`}
                   onOpen={() => openItem(item)}
                   onDelete={() => confirmDelete(item)}
+                  onToggle={() => toggleTask(item)}
                 />
               </Entrance>
             ))}
@@ -779,6 +813,7 @@ export default function CalendarScreen() {
                   item={item}
                   onOpen={() => openItem(item)}
                   onDelete={() => confirmDelete(item)}
+                  onToggle={() => toggleTask(item)}
                 />
               </Entrance>
             ))}

@@ -30,6 +30,7 @@ import { storage } from '../lib/storage';
 import { useVoiceSession, type Line } from '../lib/useVoiceSession';
 import type { BreakdownItem, BreakdownSection } from '../lib/voice';
 import { prepRow, prepSummary } from '../lib/prep';
+import { isDestructiveItem } from '../lib/pendingChanges';
 import { useKeyboardLift } from '../lib/useKeyboardLift';
 import type { RootStackParamList } from '../navigation';
 import { colors, spacing, font, NIGHT, VOICE, themed } from '../theme';
@@ -805,7 +806,10 @@ export default function AssistantScreen() {
                 const approval = line.approval!;
                 const waiting = approval.status === 'waiting' && !line.restored;
                 const ticked = approval.selected.includes(item.key);
-                const destructive = /^(delete|remove)_/.test(item.action.tool);
+                const destructive = isDestructiveItem(item);
+                // The change she is asking about right now, when the card is
+                // gone through one change at a time.
+                const asking = waiting && approval.current === item.key;
                 return (
                   <Entrance key={item.key} delay={100 + i * 40} from={12}>
                     <Pressable
@@ -813,6 +817,7 @@ export default function AssistantScreen() {
                       disabled={!waiting}
                       style={({ pressed }) => [
                         styles.checkRow,
+                        asking && (destructive ? styles.approvalRowAskingDanger : styles.approvalRowAsking),
                         !waiting && !ticked && styles.approvalRowOff,
                         pressed && styles.offerRowPressed,
                       ]}
@@ -829,6 +834,11 @@ export default function AssistantScreen() {
                         {ticked ? <Check color={VOICE.ink} size={14} strokeWidth={2.5} /> : null}
                       </View>
                       <View style={styles.checkContent}>
+                        {asking ? (
+                          <Text style={[styles.approvalAsking, start]} numberOfLines={1}>
+                            {t('pending.asking', { n: approval.step ?? 1, total: approval.total ?? 1 })}
+                          </Text>
+                        ) : null}
                         <Text
                           style={[styles.approvalVerb, start, destructive && styles.approvalVerbDanger]}
                           numberOfLines={1}
@@ -1720,6 +1730,10 @@ const styles = themed(() =>
     // ── Approval card ──
     approvalVerb: { ...font(600), fontSize: 12, color: VOICE.meta },
     approvalVerbDanger: { color: colors.danger },
+    /** The change being asked about out loud: edged, so it is clear which one a "yes" is for. */
+    approvalRowAsking: { borderWidth: 2, borderColor: VOICE.accent },
+    approvalRowAskingDanger: { borderWidth: 2, borderColor: colors.danger },
+    approvalAsking: { ...font(700), fontSize: 11, color: VOICE.accent },
     /** Left out of what was approved: still there, faded. */
     approvalRowOff: { opacity: 0.45 },
     approvalButtons: { gap: 8, marginTop: 4 },

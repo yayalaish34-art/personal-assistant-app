@@ -106,6 +106,7 @@ export const uk: Dict = {
   'form.description': 'Опис',
   'form.descriptionPlaceholder': 'Розробити дизайн нового лендінгу для запуску продукту.',
   'form.startDate': 'Дата й час початку',
+  'form.eventWhen': 'Дата й час початку',
   'form.dueDate': 'Дата й час завершення',
   'form.priority': 'Пріоритет',
   'form.priority.low': 'Низький',

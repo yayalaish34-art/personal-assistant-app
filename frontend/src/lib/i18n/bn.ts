@@ -106,6 +106,7 @@ export const bn: Dict = {
   'form.description': 'বিবরণ',
   'form.descriptionPlaceholder': 'পণ্য উদ্বোধনের জন্য নতুন ল্যান্ডিং পেজ ডিজাইন করুন।',
   'form.startDate': 'শুরুর তারিখ ও সময়',
+  'form.eventWhen': 'শুরুর তারিখ ও সময়',
   'form.dueDate': 'শেষ তারিখ ও সময়',
   'form.priority': 'অগ্রাধিকার',
   'form.priority.low': 'কম',

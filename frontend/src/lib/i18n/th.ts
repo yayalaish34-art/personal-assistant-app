@@ -106,6 +106,7 @@ export const th: Dict = {
   'form.description': 'รายละเอียด',
   'form.descriptionPlaceholder': 'ออกแบบหน้าแลนดิ้งเพจใหม่สำหรับการเปิดตัวสินค้า',
   'form.startDate': 'วันและเวลาเริ่มต้น',
+  'form.eventWhen': 'วันและเวลาเริ่มต้น',
   'form.dueDate': 'วันและเวลาที่กำหนดส่ง',
   'form.priority': 'ความสำคัญ',
   'form.priority.low': 'ต่ำ',

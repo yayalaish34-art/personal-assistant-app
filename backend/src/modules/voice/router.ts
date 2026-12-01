@@ -348,6 +348,15 @@ const toolBody = contextBody.extend({
     )
     .max(60)
     .optional(),
+  /**
+   * The changes waiting on the approval card right now, not yet saved. A plan
+   * she is revising ("Yaron a bit later") is checked against what the card is
+   * about to do, not against the calendar as it was before the card.
+   */
+  pending: z
+    .array(z.object({ tool: z.string().max(64), arguments: z.record(z.string(), z.unknown()).default({}) }))
+    .max(60)
+    .optional(),
 });
 
 voiceRouter.post(
@@ -365,6 +374,7 @@ voiceRouter.post(
         ...turnInput(body),
         ...(body.request ? { request: body.request } : {}),
         ...(body.calls ? { calls: body.calls } : {}),
+        ...(body.pending?.length ? { pending: body.pending } : {}),
       },
       actions,
     );

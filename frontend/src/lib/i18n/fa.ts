@@ -106,6 +106,7 @@ export const fa: Dict = {
   'form.description': 'توضیحات',
   'form.descriptionPlaceholder': 'طراحی صفحهٔ فرود جدید برای رونمایی محصول.',
   'form.startDate': 'تاریخ و ساعت شروع',
+  'form.eventWhen': 'تاریخ و ساعت شروع',
   'form.dueDate': 'تاریخ و ساعت سررسید',
   'form.priority': 'اولویت',
   'form.priority.low': 'کم',

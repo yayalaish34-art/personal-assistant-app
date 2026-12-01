@@ -106,6 +106,7 @@ export const zh: Dict = {
   'form.description': '描述',
   'form.descriptionPlaceholder': '为产品发布设计新的落地页。',
   'form.startDate': '开始日期和时间',
+  'form.eventWhen': '开始日期和时间',
   'form.dueDate': '截止日期和时间',
   'form.priority': '优先级',
   'form.priority.low': '低',

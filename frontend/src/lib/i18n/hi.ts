@@ -106,6 +106,7 @@ export const hi: Dict = {
   'form.description': 'विवरण',
   'form.descriptionPlaceholder': 'प्रोडक्ट लॉन्च के लिए नया लैंडिंग पेज डिज़ाइन करें.',
   'form.startDate': 'शुरू होने की तारीख और समय',
+  'form.eventWhen': 'शुरू होने की तारीख और समय',
   'form.dueDate': 'नियत तारीख और समय',
   'form.priority': 'प्राथमिकता',
   'form.priority.low': 'कम',

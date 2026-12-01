@@ -101,6 +101,7 @@ export const es: Dict = {
   'form.description': 'Descripción',
   'form.descriptionPlaceholder': 'Diseñar la nueva landing para el lanzamiento.',
   'form.startDate': 'Fecha y hora de inicio',
+  'form.eventWhen': 'Fecha y hora de inicio',
   'form.dueDate': 'Fecha y hora de vencimiento',
   'form.priority': 'Prioridad',
   'form.priority.low': 'Baja',

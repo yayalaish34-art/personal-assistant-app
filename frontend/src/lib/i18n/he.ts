@@ -360,6 +360,7 @@ export const he: Dict = {
   'form.description': 'תיאור',
   'form.descriptionPlaceholder': 'פרטים נוספים (לא חובה)',
   'form.startDate': 'תאריך התחלה ושעה',
+  'form.eventWhen': 'תאריך ושעת התחלה',
   'form.dueDate': 'תאריך יעד ושעה',
   'form.priority': 'עדיפות',
   'form.priority.low': 'נמוכה',

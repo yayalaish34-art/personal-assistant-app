@@ -106,6 +106,7 @@ export const id: Dict = {
   'form.description': 'Deskripsi',
   'form.descriptionPlaceholder': 'Rancang landing page baru untuk peluncuran produk.',
   'form.startDate': 'Tanggal & waktu mulai',
+  'form.eventWhen': 'Tanggal & waktu mulai',
   'form.dueDate': 'Tanggal & waktu tenggat',
   'form.priority': 'Prioritas',
   'form.priority.low': 'Rendah',

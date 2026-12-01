@@ -106,6 +106,7 @@ export const pl: Dict = {
   'form.description': 'Opis',
   'form.descriptionPlaceholder': 'Zaprojektować nową stronę docelową na premierę produktu.',
   'form.startDate': 'Data i godzina rozpoczęcia',
+  'form.eventWhen': 'Data i godzina rozpoczęcia',
   'form.dueDate': 'Data i godzina terminu',
   'form.priority': 'Priorytet',
   'form.priority.low': 'Niski',

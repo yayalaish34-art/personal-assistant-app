@@ -106,6 +106,7 @@ export const sv: Dict = {
   'form.description': 'Beskrivning',
   'form.descriptionPlaceholder': 'Designa den nya startsidan inför produktlanseringen.',
   'form.startDate': 'Startdatum och tid',
+  'form.eventWhen': 'Startdatum och tid',
   'form.dueDate': 'Förfallodatum och tid',
   'form.priority': 'Prioritet',
   'form.priority.low': 'Låg',

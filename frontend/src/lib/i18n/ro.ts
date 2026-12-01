@@ -106,6 +106,7 @@ export const ro: Dict = {
   'form.description': 'Descriere',
   'form.descriptionPlaceholder': 'Proiectează noua pagină de start pentru lansarea produsului.',
   'form.startDate': 'Data și ora de început',
+  'form.eventWhen': 'Data și ora de început',
   'form.dueDate': 'Data și ora limită',
   'form.priority': 'Prioritate',
   'form.priority.low': 'Scăzută',

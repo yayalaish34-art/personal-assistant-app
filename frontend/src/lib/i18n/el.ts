@@ -106,6 +106,7 @@ export const el: Dict = {
   'form.description': 'Περιγραφή',
   'form.descriptionPlaceholder': 'Σχεδίασε τη νέα landing page για την κυκλοφορία του προϊόντος.',
   'form.startDate': 'Ημερομηνία & ώρα έναρξης',
+  'form.eventWhen': 'Ημερομηνία & ώρα έναρξης',
   'form.dueDate': 'Ημερομηνία & ώρα λήξης',
   'form.priority': 'Προτεραιότητα',
   'form.priority.low': 'Χαμηλή',

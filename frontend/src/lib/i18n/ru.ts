@@ -101,6 +101,7 @@ export const ru: Dict = {
   'form.description': 'Описание',
   'form.descriptionPlaceholder': 'Спроектировать новый лендинг для запуска.',
   'form.startDate': 'Дата и время начала',
+  'form.eventWhen': 'Дата и время начала',
   'form.dueDate': 'Дата и время срока',
   'form.priority': 'Приоритет',
   'form.priority.low': 'Низкий',

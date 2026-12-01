@@ -1149,3 +1149,41 @@ check Railway logs for what the 29.11 "credits" message was.
 Deferred to the pilot: recurrence model, budget/planned payments, event
 location and reminder in the form, overlapping events layout, time picker,
 weather by date, travel from a chosen origin.
+
+### T15 — Alert levels: important, alarm, and the "time to leave" Live Activity
+DONE (local, branch `feat/alert-levels`) — needs an EAS build and a device check
+
+Three levels per task or event (new `frontend/src/lib/alertLevel.ts`), chosen
+in the form or by voice:
+- normal — the ordinary notification, unchanged.
+- important — iOS Time Sensitive (`interruptionLevel`, entitlement in
+  `app.json`): comes through a Focus. Android's reminder channel was already
+  high-importance. The "time to leave" buzz is never quieter than important.
+- alarm — a real alarm (new `alarms.ts`, package `react-native-alarm-scheduler`):
+  AlarmKit on iOS 26+, an alarm-clock alarm with a ringing screen on Android.
+  "Snooze 5 min" opens the app, which sets it again (`handleAlarmHandoff`).
+  Without iOS 26 or the permission it rings as important. The form asks for
+  the permission when "alarm" is picked.
+
+"Time to leave" Live Activity (`expo-widgets`, new `widgets/LeaveActivity.tsx`,
+`leaveActivity.ts`, `leaveMoments.ts`): a lock-screen / Dynamic Island
+countdown to the moment to leave, with a filling bar. Apple only lets it start
+with the app on screen (no server holds the calendar, so no push-to-start):
+it appears when the app is opened in the two hours before leaving, or the
+meeting is saved then. The background job ends it once the meeting starts.
+
+Backend: `alertLevel` (enum, optional) on `create_task`, `update_task`,
+`create_event`, `update_event`; set only when the user asked. API_CONTRACT.md
+updated (not breaking).
+
+Tests: new `alert-levels.test.ts` (14). `npx tsc --noEmit` passes in backend
+and frontend. Full run: 873 passed; the 16 failures are the DB-dependent
+`auth`/`chat`/`sync` files (no local Postgres).
+
+Not verified: anything native. The iOS project can't be generated on Windows,
+so the widget extension, AlarmKit and the Time Sensitive entitlement are first
+compiled by EAS. Remains: device check on iOS 26 (alarm, snooze, Live Activity
+in Hebrew), and on an older iPhone (falls back to important).
+Android: the alarm package adds USE_FULL_SCREEN_INTENT and a special-use
+foreground service, which Google Play reviews; not an issue until an Android
+release.

@@ -2,7 +2,10 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Notifications from 'expo-notifications';
 import { Platform } from 'react-native';
 
+import { cancelAlarm, cancelAllAlarms, scheduleAlarm } from './alarms';
+import { leaveLevel, readAlertLevel, type AlertLevel } from './alertLevel';
 import { t } from './i18n';
+import { forgetAllLeaveMoments, forgetLeaveMoment, noteLeaveMoment } from './leaveActivity';
 import { minutesBeforeStart, readExtraReminders, type ExtraReminder } from './prep';
 import { REMINDER_CHANNEL, ensureReminderChannel, requestNotifications } from './permissions';
 import { storage } from './storage';
@@ -15,11 +18,19 @@ import { estimateTravelMinutes, estimateWithTraffic, eventPoint } from './travel
 // id of that notification is kept alongside the row's own id so it can be
 // cancelled when the row moves, completes or is deleted — otherwise a deleted
 // meeting still rings.
+//
+// A reminder rings at one of three levels (alertLevel.ts). An "alarm" is a
+// real alarm (alarms.ts) rather than a notification; its handle is stored as
+// `alarm:<id>` in the same map, so every cancel below takes it down the same
+// way. An "important" one, or an alarm the phone can't set, is a Time
+// Sensitive notification.
 
 const HANDLE_KEY = '@pa/notificationIds';
 
-/** row id → scheduled notification id. */
+/** row id → scheduled notification id, or `alarm:<alarm id>`. */
 type Handles = Record<string, string>;
+
+const ALARM_PREFIX = 'alarm:';
 
 let configured = false;
 
@@ -83,14 +94,20 @@ const extraKey = (eventId: string, n: number) => `extra-${eventId}-${n}`;
  * never leave a "time to get ready" ringing for a meeting that is gone.
  */
 export async function cancelReminder(rowId: string): Promise<void> {
+  // The "time to leave" countdown belongs to the leave reminder (or to an
+  // event's own extras): when that goes, so does the moment it counts to.
+  // Rescheduling notes it again straight after, if the event still has one.
+  if (rowId.startsWith('leave-')) void forgetLeaveMoment(rowId.slice('leave-'.length));
   const handles = await readHandles();
   const keys = [rowId, ...Object.keys(handles).filter((k) => k.startsWith(`extra-${rowId}-`))].filter(
     (k) => handles[k],
   );
   if (keys.length === 0) return;
   for (const key of keys) {
+    const handle = handles[key];
     try {
-      await Notifications.cancelScheduledNotificationAsync(handles[key]);
+      if (handle.startsWith(ALARM_PREFIX)) await cancelAlarm(handle.slice(ALARM_PREFIX.length));
+      else await Notifications.cancelScheduledNotificationAsync(handle);
     } catch {
       /* already fired or already gone */
     }
@@ -98,6 +115,21 @@ export async function cancelReminder(rowId: string): Promise<void> {
   }
   await writeHandles(handles);
 }
+
+/**
+ * A snoozed alarm is set again under a new id (alarms.ts); the row that owned
+ * the old one owns the new one, so editing or deleting it still cancels it.
+ */
+export async function followSnoozedAlarm(oldId: string, newId: string): Promise<void> {
+  const handles = await readHandles();
+  const key = Object.keys(handles).find((k) => handles[k] === `${ALARM_PREFIX}${oldId}`);
+  if (!key) return;
+  handles[key] = `${ALARM_PREFIX}${newId}`;
+  await writeHandles(handles);
+}
+
+/** What an alarm-level reminder says on its ringing screen. */
+type AlarmWords = { title: string; stopTitle: string };
 
 /**
  * If a notification would fire during the user's sleep window, push it to
@@ -162,11 +194,36 @@ export async function scheduleReminder(input: {
    * wake time would make it useless.
    */
   exact?: boolean;
+  /** How hard it rings (alertLevel.ts). Omitted, an ordinary notification. */
+  level?: AlertLevel;
+  /** For an alarm: the big line and the stop button. Defaults to the title and "Got it". */
+  alarm?: Partial<AlarmWords>;
 }): Promise<void> {
   await cancelReminder(input.rowId);
 
-  const adjusted = input.exact ? input.at : await respectSleepHours(input.at, input.notAfter);
+  const level = readAlertLevel(input.level);
+  // An alarm was set for an exact minute; sleep hours don't move it.
+  const adjusted =
+    input.exact || level === 'alarm' ? input.at : await respectSleepHours(input.at, input.notAfter);
   if (Number.isNaN(adjusted.getTime()) || adjusted.getTime() <= Date.now()) return;
+
+  if (level === 'alarm') {
+    const alarmId = await scheduleAlarm(adjusted, {
+      title: input.alarm?.title ?? input.title,
+      ...(input.body ? { body: input.body } : {}),
+      stopTitle: input.alarm?.stopTitle ?? t('alarm.stop'),
+      snoozeTitle: t('alarm.snooze'),
+    });
+    if (alarmId) {
+      const handles = await readHandles();
+      handles[input.rowId] = `${ALARM_PREFIX}${alarmId}`;
+      await writeHandles(handles);
+      return;
+    }
+    // No alarm here (an older iPhone, or the permission refused): it rings as
+    // an important notification rather than not at all.
+  }
+
   if (!(await ensurePermission())) return;
 
   try {
@@ -175,6 +232,9 @@ export async function scheduleReminder(input: {
         title: input.title,
         ...(input.body ? { body: input.body } : {}),
         sound: true,
+        // Through a Focus, and held on the lock screen. Needs the Time
+        // Sensitive entitlement (app.json); without it iOS rings it as active.
+        ...(level !== 'normal' ? { interruptionLevel: 'timeSensitive' as const } : {}),
       },
       trigger: {
         type: Notifications.SchedulableTriggerInputTypes.DATE,
@@ -200,6 +260,7 @@ export async function scheduleTaskReminder(task: {
   title: string;
   dueAt: string | null;
   isDone?: boolean;
+  alertLevel?: AlertLevel;
 }): Promise<void> {
   if (!task.dueAt || task.isDone) {
     await cancelReminder(task.id);
@@ -227,6 +288,8 @@ export async function scheduleTaskReminder(task: {
         : t('notify.taskBody'),
     at: new Date(due - leadMinutes * 60 * 1000),
     notAfter: new Date(due),
+    level: readAlertLevel(task.alertLevel),
+    alarm: { title: task.title },
   });
 }
 
@@ -241,6 +304,7 @@ export async function scheduleEventReminder(event: {
   reminderMinutesBefore: number | null;
   /** Reminders set on top of the ordinary one (see `scheduleEventExtraReminders`). */
   extraReminders?: ExtraReminder[];
+  alertLevel?: AlertLevel;
 }): Promise<void> {
   if (event.reminderMinutesBefore === null || event.reminderMinutesBefore === undefined) {
     await cancelReminder(event.id);
@@ -273,6 +337,8 @@ export async function scheduleEventReminder(event: {
     body,
     at: new Date(starts - mins * 60 * 1000),
     notAfter: new Date(starts),
+    level: readAlertLevel(event.alertLevel),
+    alarm: { title: event.title },
   });
 
   // A second buzz for events with a place: "time to head out, drive is
@@ -298,6 +364,7 @@ export async function scheduleEventExtraReminders(event: {
   startsAt: string;
   location?: string | null;
   extraReminders?: ExtraReminder[];
+  alertLevel?: AlertLevel;
 }): Promise<void> {
   const extras = readExtraReminders(event.extraReminders);
   if (extras.length === 0) return;
@@ -308,20 +375,36 @@ export async function scheduleEventExtraReminders(event: {
     const at = new Date(extra.at);
     if (at.getTime() <= Date.now() || at.getTime() >= starts) continue;
     const minutes = minutesBeforeStart(extra.at, event.startsAt);
+    const leaving = extra.label === 'leave';
     const body =
       extra.label === 'prep'
         ? t('prep.notifyPrep', { title: event.title, minutes })
-        : extra.label === 'leave'
+        : leaving
           ? t(place ? 'prep.notifyLeavePlace' : 'prep.notifyLeave', { title: event.title, place, minutes })
           : t('notify.eventBody', { title: event.title, minutes });
     await scheduleReminder({
       rowId: extraKey(event.id, n),
-      title: t('notify.eventTitle'),
+      title: leaving ? t('alarm.leaveTitle') : t('notify.eventTitle'),
       body,
       at,
       notAfter: new Date(starts),
       exact: true,
+      level: leaving ? leaveLevel(event.alertLevel) : readAlertLevel(event.alertLevel),
+      alarm: leaving
+        ? { title: t('alarm.leaveTitle'), stopTitle: t('alarm.onMyWay') }
+        : { title: event.title },
     });
+    // A plan's own "time to leave" is what the lock-screen countdown runs to.
+    if (leaving) {
+      void noteLeaveMoment({
+        eventId: event.id,
+        title: event.title,
+        place: place || null,
+        leaveAt: at.getTime(),
+        startsAt: starts,
+        travelMin: null,
+      });
+    }
   }
 }
 
@@ -343,6 +426,7 @@ export async function scheduleEventLeaveReminder(
     locationLat?: number | null;
     locationLng?: number | null;
     extraReminders?: ExtraReminder[];
+    alertLevel?: AlertLevel;
   },
   /**
    * A travel time already worked out — the live-traffic one from
@@ -371,15 +455,38 @@ export async function scheduleEventLeaveReminder(
   // the regular reminder already covers it.
   if (leaveAt.getTime() <= Date.now()) {
     await cancelReminder(leaveId);
+    // Nothing left to ring, but until the meeting starts the lock screen can
+    // still say "time to go".
+    if (starts > Date.now()) {
+      void noteLeaveMoment({
+        eventId: event.id,
+        title: event.title,
+        place: loc,
+        leaveAt: leaveAt.getTime(),
+        startsAt: starts,
+        travelMin,
+      });
+    }
     return;
   }
 
   await scheduleReminder({
     rowId: leaveId,
-    title: t('notify.eventTitle'),
+    title: t('alarm.leaveTitle'),
     body: t('notify.eventBodyTravel', { title: event.title, travel: travelMin }),
     at: leaveAt,
     notAfter: new Date(starts),
+    // Missing this one is what makes someone late: never quieter than important.
+    level: leaveLevel(event.alertLevel),
+    alarm: { title: t('alarm.leaveTitle'), stopTitle: t('alarm.onMyWay') },
+  });
+  void noteLeaveMoment({
+    eventId: event.id,
+    title: event.title,
+    place: loc,
+    leaveAt: leaveAt.getTime(),
+    startsAt: starts,
+    travelMin,
   });
 }
 
@@ -406,6 +513,7 @@ export async function refineLeaveRemindersWithTraffic(
     endedAt?: string | null;
     reminderMinutesBefore?: number | null;
     extraReminders?: ExtraReminder[];
+    alertLevel?: AlertLevel;
   }[],
 ): Promise<void> {
   const now = Date.now();
@@ -508,5 +616,7 @@ export async function cancelAllReminders(): Promise<void> {
   } catch {
     /* nothing scheduled */
   }
+  await cancelAllAlarms();
+  await forgetAllLeaveMoments();
   await writeHandles({});
 }

@@ -10,6 +10,7 @@ import {
 import { guessCategory, HISTORY_CAP, normalizeName, type ShoppingHistory } from './shopping';
 import { missingRecurring, type Budgets, type MonthBudgets } from './finance';
 import { getVoiceLanguage } from './i18n';
+import { storedAlertLevel, type AlertLevel } from './alertLevel';
 import type { Project, TaskPriority } from './projects';
 import { shiftExtraReminders, type ExtraReminder } from './prep';
 
@@ -153,6 +154,8 @@ export type Task = {
    * meeting that is close by (fit_errands).
    */
   locationHint?: string;
+  /** How hard its reminder rings (alertLevel.ts). Absent is normal. */
+  alertLevel?: AlertLevel;
 };
 
 export type { Project } from './projects';
@@ -184,6 +187,11 @@ export type Event = {
    * is saved, shifted with the event when it moves, and cancelled with it.
    */
   extraReminders?: ExtraReminder[];
+  /**
+   * How hard its reminders ring (alertLevel.ts). Absent is normal; the "time
+   * to leave" one is never quieter than important.
+   */
+  alertLevel?: AlertLevel;
   /** Set on every occurrence of a repeating event; they share one id. */
   seriesId?: string;
   /** How the series repeats — a copy on each occurrence, so it can be shown without a lookup. */
@@ -1049,6 +1057,7 @@ async function topUpSeriesNow(): Promise<void> {
         endsAt: o.endsAt,
         endedAt: null,
         reminderMinutesBefore: o.def.reminderMinutesBefore,
+        ...storedAlertLevel(o.def.alertLevel),
         seriesId: o.seriesId,
         recurrence: o.def.recurrence,
         createdAt: stamp,
@@ -1096,6 +1105,7 @@ async function createEventRow(e: {
   startsAt: string;
   endsAt?: string;
   reminderMinutesBefore?: number | null;
+  alertLevel?: AlertLevel;
   /** Set to make this one occurrence of a series (`createEventSeries` is the usual way). */
   seriesId?: string;
   recurrence?: Recurrence;
@@ -1116,6 +1126,7 @@ async function createEventRow(e: {
       endsAt: e.endsAt ?? new Date(new Date(e.startsAt).getTime() + 60 * 60 * 1000).toISOString(),
       endedAt: null,
       reminderMinutesBefore: e.reminderMinutesBefore ?? null,
+      ...storedAlertLevel(e.alertLevel),
       ...(e.seriesId && e.recurrence ? { seriesId: e.seriesId, recurrence: e.recurrence } : {}),
       createdAt: nowIso(),
       updatedAt: e.updatedAt,
@@ -1172,6 +1183,7 @@ async function createEventSeries(s: {
   note?: string | null;
   location?: string | null;
   reminderMinutesBefore: number | null;
+  alertLevel?: AlertLevel;
   recurrence: Recurrence;
   occurrences: Array<{ id: string; startsAt: string; endsAt?: string }>;
   updatedAt: string;
@@ -1199,6 +1211,7 @@ async function createEventSeries(s: {
           o.endsAt ?? new Date(Date.parse(o.startsAt) + s.recurrence.durationMinutes * 60_000).toISOString(),
         endedAt: null,
         reminderMinutesBefore: s.reminderMinutesBefore,
+        ...storedAlertLevel(s.alertLevel),
         seriesId: s.seriesId,
         recurrence: s.recurrence,
         createdAt: nowIso(),
@@ -1218,6 +1231,7 @@ async function createEventSeries(s: {
           note: s.note ?? null,
           location: s.location ?? null,
           reminderMinutesBefore: s.reminderMinutesBefore,
+          ...storedAlertLevel(s.alertLevel),
           recurrence: s.recurrence,
         },
         through,
@@ -1411,6 +1425,7 @@ export const api = {
     dependsOn?: string[];
     durationMinutes?: number;
     locationHint?: string;
+    alertLevel?: AlertLevel;
   }) => {
     const rows = await readList<Task>(KEYS.tasks);
     // Same id twice is a no-op, keeping the old create-is-idempotent rule.
@@ -1432,6 +1447,7 @@ export const api = {
       ...(t.dependsOn && t.dependsOn.length > 0 ? { dependsOn: t.dependsOn } : {}),
       ...(t.durationMinutes ? { durationMinutes: t.durationMinutes } : {}),
       ...(t.locationHint?.trim() ? { locationHint: t.locationHint.trim() } : {}),
+      ...storedAlertLevel(t.alertLevel),
     };
     await writeList(KEYS.tasks, [task, ...rows]);
     // Reminders are scheduled here rather than in the screens, so a task the
@@ -1444,7 +1460,7 @@ export const api = {
 
   updateTask: async (
     id: string,
-    rawPatch: Partial<Pick<Task, 'title' | 'notes' | 'startAt' | 'dueAt' | 'isDone' | 'priority'>> & {
+    rawPatch: Partial<Pick<Task, 'title' | 'notes' | 'startAt' | 'dueAt' | 'isDone' | 'priority' | 'alertLevel'>> & {
       updatedAt?: string;
       /** Moved because a task it waits for moved: not a slip, so not counted as one. */
       cascade?: boolean;

@@ -106,6 +106,7 @@ export const ja: Dict = {
   'form.description': '説明',
   'form.descriptionPlaceholder': '製品ローンチ向けの新しいランディングページをデザインする。',
   'form.startDate': '開始日時',
+  'form.eventWhen': '開始日時',
   'form.dueDate': '期限日時',
   'form.priority': '優先度',
   'form.priority.low': '低',

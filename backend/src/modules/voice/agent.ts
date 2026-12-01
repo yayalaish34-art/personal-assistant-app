@@ -2608,6 +2608,16 @@ export function buildSystemPrompt(input: {
     '  user gave no priority, keep the old entry, put the new one at the nearest free',
     '  time (the first `alternatives`) and ask once "לאשר?". Never move anything the',
     '  plan does not name.',
+    '- In a clash where the user already said the new one wins (urgent, more',
+    '  important, "instead", "move X"), call create_event for the NEW entry FIRST,',
+    '  at the time they said, with confirmedClash: true. The server prepares the',
+    '  move of the other entry itself (planPrepared) — do not ask its hour and do',
+    '  not move it yourself; just say the plan once and ask "לאשר הכל?".',
+    '- REVISING A PLAN on the card ("לא, את ירון קצת יותר מאוחר", "אחרי שתים',
+    '  עשרה"): do NOT cancel the card and do NOT ask again about the parts that',
+    '  stay. Call the tool only for the part that changes — it replaces that row',
+    '  on the card — keep everything else (the new entry stays at the time the',
+    '  user asked, never another one), then say the whole plan again once.',
     '- NEVER claim an entry exists, was found, or was changed unless a tool result',
     '  returned it. If the entry the user named is not on the agenda ("cancel the',
     '  meeting with Ofaki" and there is none), say plainly "לא מצאתי פגישה עם אופקי"',
@@ -2726,6 +2736,12 @@ export interface VoiceTurnInput {
   request?: string;
   /** The tools called since that request began, as the phone or this turn saw them. */
   calls?: ToolCallRecord[];
+  /**
+   * The changes on the approval card that wait for the user's yes. Not saved,
+   * so not in `snapshot`; but a plan being revised is checked against them —
+   * "Yaron a bit later" while the card already books Ofek at his old time.
+   */
+  pending?: Array<{ tool: string; arguments: Record<string, unknown> }>;
 }
 
 export interface VoiceTurnResult {
@@ -3087,10 +3103,13 @@ export async function executeToolCall(
   // A delete has to be of something the user named, and a task has to be at a
   // time the user gave — both checked against their own words.
   const said = input.request ?? (input.text || undefined);
-  // A move that is the other half of a clash plan she already prepared this turn
-  // (the new entry is on the card with confirmedClash) is part of that plan: it
-  // needs neither an hour nor a name from the user's own words.
-  const inPlan = outcome.action ? isClashPlanMove(outcome.action, input.snapshot, actions) : false;
+  // What is already prepared: this turn's actions and the card's waiting rows.
+  const pending = (input.pending ?? []).map((p) => ({ tool: p.tool, arguments: p.arguments ?? {} }) as VoiceAction);
+  const prepared = [...pending, ...actions];
+  // A move that is the other half of a clash plan already prepared (the new
+  // entry is on the card with confirmedClash) is part of that plan: it needs
+  // neither an hour nor a name from the user's own words.
+  const inPlan = outcome.action ? isClashPlanMove(outcome.action, input.snapshot, prepared) : false;
   const unnamed = outcome.action && !inPlan ? reviewTarget(outcome.action, input.snapshot, said) : null;
   if (unnamed) return answered(unnamed);
   const unmoved =
@@ -3129,22 +3148,27 @@ export async function executeToolCall(
   // A time that survives the gate still has to be a time the person can keep.
   // That check reaches a geocoder, so it cannot live inside `collectAction`,
   // which is synchronous and stays that way.
+  // Checked against the calendar as the card would leave it: a row this call
+  // replaces is left out, every other waiting change counts.
+  const planned = outcome.action ? withPending(input.snapshot, pending, outcome.action) : input.snapshot;
   const reviewed = outcome.action
     ? await reviewProposedTime(
         outcome.action,
-        input.snapshot,
+        planned,
         input.timezone,
         input.now.getTime(),
         input.profile,
         input.language,
+        said,
       )
     : null;
   if (reviewed) {
-    actions.push(reviewed.action);
+    pushReplacing(actions, reviewed.action);
+    for (const extra of reviewed.extra ?? []) pushReplacing(actions, extra);
     return answered(withSpokenTimes(reviewed.result, outcome.action, input));
   }
 
-  if (outcome.action) actions.push(outcome.action);
+  if (outcome.action) pushReplacing(actions, outcome.action);
   // The ordinary ending: a spoken form of the time for a Hebrew reply, and —
   // for a deleted event — the shopping items that were for it, to ask about.
   const result = outcome.action
@@ -6396,6 +6420,10 @@ async function reviewMove(
     if (!bareYes && !saidClock(clause) && !saidClock(request)) {
       const was = row.when && !Number.isNaN(Date.parse(row.when)) ? spokenOf(row.when).spoken : undefined;
       const fromDay = Number.isFinite(rowStart) ? weekdayWord(language, zone, rowStart) : undefined;
+      // "Book Ofek at 10:30 over Yaron and move Yaron later": the move is half of
+      // a clash plan the new booking prepares; asking its hour is the wrong question.
+      const makesRoom =
+        !onTasks && /(תקבע|לקבוע|קבע|תכניס|להכניס|תשים|book|schedule|\badd\b)/i.test(request) && saidClock(request);
       const sameDayMove = Boolean(
         targetDay && Number.isFinite(rowStart) && today(zone, rowStart) === targetDay.date,
       );
@@ -6425,7 +6453,10 @@ async function reviewMove(
           (question ? `, in Hebrew exactly like this: "${question}"` : ' (say each window as a time range, never invent one)') +
           '. The user may also say "באותה שעה" (the same time' +
           (was ? `, ${was}` : '') +
-          ') or name an hour. When they answer, call the tool again with that time and confirmedTime: true. If no window is free that day, say so and ask which other day or hour. Nothing was changed.',
+          ') or name an hour. When they answer, call the tool again with that time and confirmedTime: true. If no window is free that day, say so and ask which other day or hour. Nothing was changed.' +
+          (makesRoom
+            ? ` BUT this request books something NEW in this entry's place ("${request.trim().slice(0, 120)}"): do NOT ask the question above. Call create_event for the new entry at the time the user said, with confirmedClash: true — the server then moves "${row.title}" out of the way itself and puts the whole plan on the card in one go.`
+            : ''),
       });
     }
   }
@@ -6606,7 +6637,8 @@ async function reviewProposedTime(
   now: number,
   profile?: Profile,
   language = 'en',
-): Promise<{ action: VoiceAction; result: string } | null> {
+  said?: string,
+): Promise<{ action: VoiceAction; result: string; extra?: VoiceAction[] } | null> {
   if (action.tool !== 'create_event' && action.tool !== 'update_event') return null;
 
   const args = action.arguments;
@@ -6656,11 +6688,75 @@ async function reviewProposedTime(
     slotPrefs,
     args.confirmedTight === true,
   );
-  // The user wants this one at that time (more urgent, or "put it there") and
-  // she is preparing the whole plan, the clashing entry moved included: the
-  // overlap is the plan, not a reason to refuse. A clash that also makes a
-  // journey impossible is still refused below.
-  if (!verdict.ok && verdict.reason === 'clash' && !verdict.travel && args.confirmedClash === true) return null;
+  // The user wants this one at that time (more urgent, or "put it there", or
+  // "move the other one"): the overlap is the plan, not a reason to refuse.
+  // The whole plan is prepared HERE, in one go — this entry at its time and the
+  // entry in its way moved to the nearest free slot — so it never depends on her
+  // making a second call (in a live session each call is its own request, and
+  // the second half used to be refused for want of an hour). A clash that also
+  // makes a journey impossible is still refused below.
+  if (!verdict.ok && verdict.reason === 'clash' && !verdict.travel) {
+    const inWay = snapshot.events.find(
+      (e) => e.title === verdict.clashWith && e.id !== movingId && !e.id.startsWith(PENDING_ID),
+    );
+    const wants =
+      args.confirmedClash === true ||
+      (inWay ? userGivesWay(said, action.tool, inWay.title) : false);
+    if (wants) {
+      const booked: VoiceAction = { tool: action.tool, arguments: { ...args, confirmedClash: true } };
+      const move = inWay
+        ? await suggestMoveFor(
+            inWay,
+            proposed,
+            known,
+            movingId,
+            timeZone,
+            now,
+            slotPrefs,
+            language,
+            verdict.durationMinutes,
+            moveWishes(said, inWay, timeZone),
+          )
+        : null;
+      if (!move) {
+        // Nowhere for the other one to go: only an explicit "put it there
+        // anyway" books it on top; a priority alone falls through to plan B.
+        if (args.confirmedClash === true) return null;
+      } else {
+        const moveAction: VoiceAction = { tool: 'update_event', arguments: { ...move.updateArguments } };
+        const newSpoken = spokenField(language, timeZone, startsAt).spoken;
+        const sentence =
+          language === 'he'
+            ? `${proposed.title}${newSpoken ? ` ב${newSpoken}` : ''}, ו${move.title} עובר ל${move.sameDay ? '' : `${move.weekday ?? ''} ב`}${move.spoken ?? move.when}. לאשר הכל?`
+            : undefined;
+        return {
+          action: booked,
+          extra: [moveAction],
+          result: JSON.stringify({
+            ok: true,
+            planPrepared: true,
+            prepared: [
+              { what: 'new', title: proposed.title, startsAt, ...(newSpoken ? { spoken: newSpoken } : {}) },
+              {
+                what: 'moved',
+                id: move.id,
+                title: move.title,
+                from: move.currentSpoken ?? move.currentStartsAt,
+                startsAt: move.startsAt,
+                ...(move.spoken ? { spoken: move.spoken } : {}),
+                when: move.when,
+              },
+            ],
+            instruction:
+              `The WHOLE plan is already on the approval card: "${proposed.title}" at the time the user asked AND "${move.title}" moved out of its way. ` +
+              'Do NOT call update_event for it yourself and do NOT ask anything step by step. Say it in ONE sentence and ask once' +
+              (sentence ? `, in Hebrew like this: "${sentence}"` : ' to approve it all') +
+              '. If the user wants it otherwise ("later", "after twelve", another hour), call update_event for that entry with the time they said — it replaces the row on the card; the rest of the plan stays.',
+          }),
+        };
+      }
+    }
+  }
   if (verdict.ok) {
     if (!verdict.legs?.length) return null;
     // The booking goes through exactly as it would have; only what she hears
@@ -6831,6 +6927,155 @@ async function reviewProposedTime(
   };
 }
 
+
+/** Ids given to entries the card is about to create, so they can stand in the calendar. */
+const PENDING_ID = 'pending:';
+
+/**
+ * The calendar as it will be once the card is approved: waiting moves and
+ * deletions applied, waiting new entries added. A row the current call
+ * replaces — the same entry moved again, or the same new entry prepared again —
+ * is left out, so a revision is never checked against its own earlier draft.
+ */
+export function withPending(snapshot: Snapshot, pending: VoiceAction[], current: VoiceAction): Snapshot {
+  if (pending.length === 0) return snapshot;
+  const curId = typeof current.arguments.id === 'string' ? current.arguments.id : null;
+  const curTitle = current.tool === 'create_event' ? createKey(current.arguments) : null;
+  let events = snapshot.events.slice();
+  pending.forEach((p, i) => {
+    const a = p.arguments ?? {};
+    const id = typeof a.id === 'string' ? a.id : null;
+    if (p.tool === 'create_event') {
+      if (curTitle && createKey(a) === curTitle) return;
+      if (typeof a.startsAt !== 'string' || typeof a.title !== 'string') return;
+      events.push({
+        id: `${PENDING_ID}${i}`,
+        title: a.title,
+        startsAt: a.startsAt,
+        endsAt: typeof a.endsAt === 'string' ? a.endsAt : null,
+        location: typeof a.location === 'string' ? a.location : null,
+      } as Snapshot['events'][number]);
+      return;
+    }
+    if (!id || id === curId) return;
+    if (p.tool === 'delete_event') {
+      events = events.filter((e) => e.id !== id);
+    } else if (p.tool === 'update_event') {
+      events = events.map((e) => {
+        if (e.id !== id) return e;
+        const startsAt = typeof a.startsAt === 'string' ? a.startsAt : e.startsAt;
+        let endsAt = typeof a.endsAt === 'string' ? a.endsAt : e.endsAt ?? null;
+        // A new start with no new end keeps the entry's length.
+        if (typeof a.startsAt === 'string' && typeof a.endsAt !== 'string' && e.endsAt) {
+          const len = Date.parse(e.endsAt) - Date.parse(e.startsAt);
+          if (Number.isFinite(len) && len > 0) endsAt = new Date(Date.parse(startsAt) + len).toISOString();
+        }
+        return {
+          ...e,
+          startsAt,
+          endsAt,
+          ...(typeof a.title === 'string' && a.title ? { title: a.title } : {}),
+          ...(typeof a.location === 'string' ? { location: a.location } : {}),
+        };
+      });
+    }
+  });
+  return { ...snapshot, events };
+}
+
+function titleKey(v: unknown): string {
+  return typeof v === 'string' ? v.trim().toLowerCase().replace(/\s+/g, ' ') : '';
+}
+
+/** A new entry is "the same one again" by title AND day — a weekly workout is not one entry. */
+function createKey(args: Record<string, unknown>): string {
+  const day = typeof args.startsAt === 'string' ? args.startsAt.slice(0, 10) : '';
+  return `${titleKey(args.title)}|${day}`;
+}
+
+/**
+ * Adds a prepared change, replacing an earlier one for the same entry: the
+ * last word on where Yaron goes is the one that stands.
+ */
+function pushReplacing(actions: VoiceAction[], next: VoiceAction): void {
+  const id = typeof next.arguments.id === 'string' ? next.arguments.id : null;
+  const sameEntry = (a: VoiceAction) =>
+    (id !== null &&
+      a.arguments.id === id &&
+      ['update_event', 'delete_event'].includes(a.tool) &&
+      ['update_event', 'delete_event'].includes(next.tool)) ||
+    (next.tool === 'create_event' && a.tool === 'create_event' && createKey(a.arguments) === createKey(next.arguments));
+  const at = actions.findIndex(sameEntry);
+  if (at >= 0) actions.splice(at, 1);
+  actions.push(next);
+}
+
+/** Words that say the new one wins: it is urgent or more important, or goes instead. */
+const PRIORITY_WORDS =
+  /(דחו[פף]|יותר חשוב|חשוב(?:ה)? יותר|עדיפות|קודם כל|במקום|על חשבון|urgent|more important|priority|instead)/i;
+/** Words that ask for the other one to make room. */
+const MOVE_OTHER_WORDS =
+  /(תזיז|להזיז|תעביר|להעביר|תדח|לדחות|תקדימ|להקדים|\bmove\b|\bpush\b|\bbump\b|reschedule)/i;
+/** Words in a title that do not say which one it is. */
+const GENERIC_TITLE_WORDS = new Set(['פגישה', 'פגישת', 'עם', 'של', 'שיחה', 'meeting', 'with', 'call', 'the']);
+
+/** Whether what the user said names this entry ("ירון" for "פגישה עם ירון זאבי"). */
+function mentionsEntry(said: string, title: string): boolean {
+  const hay = said.toLowerCase();
+  return title
+    .toLowerCase()
+    .split(/[\s,.\-–—'"״׳]+/)
+    .filter((w) => w.length >= 2 && !GENERIC_TITLE_WORDS.has(w))
+    .some((w) => hay.includes(w.replace(/^[והבלמש](?=\S{3,})/, '')) || hay.includes(w));
+}
+
+/**
+ * Whether the user's own words already decide a clash in favour of the new
+ * entry: it is urgent or more important, or they said to move the other one.
+ * Moving an entry is itself a "move" — so for a move, "move" counts only when
+ * the entry in the way is the one named.
+ */
+export function userGivesWay(said: string | undefined, tool: string, inWayTitle: string): boolean {
+  if (!said?.trim()) return false;
+  if (PRIORITY_WORDS.test(said)) return true;
+  if (!MOVE_OTHER_WORDS.test(said)) return false;
+  return tool === 'create_event' || mentionsEntry(said, inWayTitle);
+}
+
+interface MoveWishes {
+  /** "a bit later": not before where it is now. */
+  laterOnly?: boolean;
+  /** "after twelve": not before this instant. */
+  notBefore?: number;
+}
+
+/** "later", "after twelve" — what the user said about where the other one goes. */
+function moveWishes(said: string | undefined, entry: Snapshot['events'][number], zone: string): MoveWishes {
+  if (!said) return {};
+  const wishes: MoveWishes = {};
+  if (/(מאוחר|יותר מאוחר|אחר כך|\blater\b)/i.test(said)) wishes.laterOnly = true;
+  const m = said.match(/(?:אחרי|מאחרי|after)\s*(?:ה[-־]?|ה)?\s*(\d{1,2})(?::(\d{2}))?/i);
+  if (m) {
+    let hour = Number(m[1]);
+    const minute = m[2] ? Number(m[2]) : 0;
+    const start = Date.parse(entry.startsAt);
+    if (Number.isFinite(start) && hour >= 0 && hour <= 23) {
+      const entryHour = Number(
+        new Intl.DateTimeFormat('en-GB', { timeZone: zone, hour: '2-digit', hour12: false }).format(new Date(start)),
+      );
+      // "after one" said about an afternoon is 13:00, not one at night.
+      if (hour < 12 && hour + 12 > entryHour && hour < entryHour) hour += 12;
+      const [y, mo, d] = today(zone, start).split('-').map(Number);
+      const at = fromLocal(y!, mo!, d!, hour, minute, zone);
+      if (Number.isFinite(at)) {
+        wishes.notBefore = at;
+        wishes.laterOnly = true;
+      }
+    }
+  }
+  return wishes;
+}
+
 /** Where a clashing entry can go: the slot nearest to where it is that fits it and the new entry. */
 interface SuggestedMove {
   id: string;
@@ -6867,6 +7112,7 @@ async function suggestMoveFor(
   prefs: ReturnType<typeof availabilityPrefs>,
   language: string,
   newMinutes: number,
+  wishes: MoveWishes = {},
 ): Promise<SuggestedMove | null> {
   const start = Date.parse(clashing.startsAt);
   if (!Number.isFinite(start)) return null;
@@ -6897,7 +7143,11 @@ async function suggestMoveFor(
       ? { ...e, startsAt: new Date(s - airMs).toISOString(), endsAt: new Date(eEnd + airMs).toISOString() }
       : e;
   });
-  const pool = findFreeSlots(clashing.startsAt, minutes, padded, zone, 12, now, prefs);
+  const found = findFreeSlots(clashing.startsAt, minutes, padded, zone, 12, now, prefs);
+  // "Later" / "after twelve": only slots from there on, while there are any.
+  const floor = Math.max(wishes.laterOnly ? start : -Infinity, wishes.notBefore ?? -Infinity);
+  const wished = Number.isFinite(floor) ? found.filter((c) => Date.parse(c) >= floor) : found;
+  const pool = wished.length > 0 ? wished : found;
   if (pool.length === 0) return null;
   let pick: string | null = null;
   for (const candidate of pool) {

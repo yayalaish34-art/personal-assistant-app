@@ -106,6 +106,7 @@ export const vi: Dict = {
   'form.description': 'Mô tả',
   'form.descriptionPlaceholder': 'Thiết kế trang chủ mới cho đợt ra mắt sản phẩm.',
   'form.startDate': 'Ngày & giờ bắt đầu',
+  'form.eventWhen': 'Ngày & giờ bắt đầu',
   'form.dueDate': 'Ngày & giờ hết hạn',
   'form.priority': 'Mức độ ưu tiên',
   'form.priority.low': 'Thấp',

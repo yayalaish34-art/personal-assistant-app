@@ -101,6 +101,7 @@ export const ar: Dict = {
   'form.description': 'الوصف',
   'form.descriptionPlaceholder': 'تصميم صفحة الهبوط الجديدة للإطلاق.',
   'form.startDate': 'تاريخ ووقت البدء',
+  'form.eventWhen': 'تاريخ ووقت البدء',
   'form.dueDate': 'تاريخ ووقت الاستحقاق',
   'form.priority': 'الأولوية',
   'form.priority.low': 'منخفضة',

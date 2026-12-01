@@ -106,6 +106,7 @@ export const nl: Dict = {
   'form.description': 'Beschrijving',
   'form.descriptionPlaceholder': 'Ontwerp de nieuwe landingspagina voor de productlancering.',
   'form.startDate': 'Startdatum en -tijd',
+  'form.eventWhen': 'Startdatum en -tijd',
   'form.dueDate': 'Vervaldatum en -tijd',
   'form.priority': 'Prioriteit',
   'form.priority.low': 'Laag',

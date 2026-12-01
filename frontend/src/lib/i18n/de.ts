@@ -106,6 +106,7 @@ export const de: Dict = {
   'form.description': 'Beschreibung',
   'form.descriptionPlaceholder': 'Die neue Landingpage für den Produktlaunch gestalten.',
   'form.startDate': 'Start: Datum & Uhrzeit',
+  'form.eventWhen': 'Start: Datum & Uhrzeit',
   'form.dueDate': 'Fällig: Datum & Uhrzeit',
   'form.priority': 'Priorität',
   'form.priority.low': 'Niedrig',

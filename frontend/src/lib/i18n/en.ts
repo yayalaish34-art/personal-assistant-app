@@ -368,6 +368,7 @@ export const en = {
   'form.description': 'Description',
   'form.descriptionPlaceholder': 'More details (optional)',
   'form.startDate': 'Start Date & time',
+  'form.eventWhen': 'Date & start time',
   'form.dueDate': 'Due Date & time',
   'form.priority': 'Priority',
   'form.priority.low': 'Low',

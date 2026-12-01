@@ -14,6 +14,7 @@ import { requestMicrophone } from './permissions';
 import { linesFromSaved, linesToSave } from './savedLines';
 import {
   actionsOf,
+  mergeIntoCard,
   describeChanges,
   dropRows,
   heldResult,
@@ -583,8 +584,15 @@ export function useVoiceSession(options: {
       // own list of the request's parts.
       const turn = userTurnCount(historyRef.current);
       const request = lastUserText(historyRef.current);
+      // What the card is about to do, so a revision is checked against it.
+      const card = approvalRef.current
+        ? linesRef.current.find((l) => l.id === approvalRef.current!.lineId)?.approval
+        : undefined;
+      const pending =
+        card?.status === 'waiting' ? actionsOf(card.items.filter((i) => card.selected.includes(i.key))) : [];
       const { result, actions } = await runAgentTool(name, args, userNameRef.current, {
         request,
+        ...(pending.length > 0 ? { pending } : {}),
         ...(name === 'request_checklist' ? { calls: callsForTurn(ledgerRef.current, turn) } : {}),
       });
       ledgerRef.current = recordCall(ledgerRef.current, turn, {
@@ -1158,14 +1166,15 @@ export function useVoiceSession(options: {
     const turn = breakdownRef.current.turn;
     const open = approvalRef.current;
     const openLine = open ? linesRef.current.find((l) => l.id === open.lineId) : undefined;
-    if (open && open.turn === turn && openLine?.approval?.status === 'waiting') {
-      setApproval(open.lineId, (a) => ({
-        ...a,
-        items: [...a.items, ...items],
-        selected: [...a.selected, ...items.map((i) => i.key)],
-      }));
+    // A card still waiting for its yes takes the new rows, whichever request
+    // they came from: "no, Yaron a bit later" revises the plan on it — the
+    // row for Yaron is replaced, the new meeting stays — instead of a second
+    // card holding only the part that changed.
+    if (open && openLine?.approval?.status === 'waiting' && !openLine.restored) {
+      const merged = mergeIntoCard(openLine.approval.items, openLine.approval.selected, items);
+      setApproval(open.lineId, (a) => ({ ...a, ...merged }));
       // Everything now on the card that is ticked: what her question must name.
-      return [...openLine.approval.items.filter((i) => openLine.approval!.selected.includes(i.key)), ...items];
+      return merged.items.filter((i) => merged.selected.includes(i.key));
     }
     const lineId = uuid();
     approvalRef.current = { lineId, turn };

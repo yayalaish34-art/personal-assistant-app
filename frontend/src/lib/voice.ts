@@ -915,7 +915,7 @@ export async function runAgentTool(
    * since they began. The server cannot hear the live audio, so this is how it
    * knows how long the request was and what was already done about it.
    */
-  context?: { request?: string; calls?: LedgerCall[] },
+  context?: { request?: string; calls?: LedgerCall[]; pending?: Array<{ tool: string; arguments: Record<string, unknown> }> },
 ): Promise<{ result: string; actions: VoiceAction[] }> {
   return postAgent('/tool', {
     ...(await deviceContext(userName)),
@@ -923,6 +923,7 @@ export async function runAgentTool(
     arguments: args,
     ...(context?.request ? { request: context.request.slice(0, 8000) } : {}),
     ...(context?.calls ? { calls: context.calls } : {}),
+    ...(context?.pending?.length ? { pending: context.pending.slice(0, 60) } : {}),
   });
 }
 

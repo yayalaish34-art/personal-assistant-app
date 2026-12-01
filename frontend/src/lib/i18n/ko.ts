@@ -106,6 +106,7 @@ export const ko: Dict = {
   'form.description': '설명',
   'form.descriptionPlaceholder': '제품 출시를 위한 새 랜딩 페이지를 디자인하세요.',
   'form.startDate': '시작 날짜 및 시간',
+  'form.eventWhen': '시작 날짜 및 시간',
   'form.dueDate': '마감 날짜 및 시간',
   'form.priority': '우선순위',
   'form.priority.low': '낮음',

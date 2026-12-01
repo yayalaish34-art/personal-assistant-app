@@ -502,6 +502,51 @@ export function describeChanges(
 }
 
 /** Every change the ticked rows stand for, in order. */
+/**
+ * Which entry a row is about, so a later change to the same entry replaces it:
+ * a move or delete by the entry's id, a new event or task by its title.
+ */
+export function entryKey(item: PendingItem): string | null {
+  const a = item.action;
+  const id = typeof a.arguments?.id === 'string' ? a.arguments.id : '';
+  const title = typeof a.arguments?.title === 'string' ? a.arguments.title.trim().toLowerCase().replace(/\s+/g, ' ') : '';
+  if (id && /^(update|delete)_event$/.test(a.tool)) return `event:${id}`;
+  if (id && /^(update|delete|complete)_task$/.test(a.tool)) return `task:${id}`;
+  // A new entry by title and day: a workout on Monday and one on Wednesday are two rows.
+  const day = (v: unknown) => (typeof v === 'string' ? v.slice(0, 10) : '');
+  if (item.actions && item.actions.length > 1) return null;
+  if (title && a.tool === 'create_event') return `new-event:${title}|${day(a.arguments.startsAt)}`;
+  if (title && a.tool === 'create_task') return `new-task:${title}|${day(a.arguments.dueAt)}`;
+  return null;
+}
+
+/**
+ * A plan being revised on the card ("Yaron a bit later"): the new rows go on
+ * the same card, and a row for an entry that already has one replaces it, in
+ * its place. Everything else on the card stays as it was — the new meeting is
+ * not lost because only the other one was changed.
+ */
+export function mergeIntoCard(
+  items: PendingItem[],
+  selected: string[],
+  incoming: PendingItem[],
+): { items: PendingItem[]; selected: string[] } {
+  const next = items.slice();
+  const ticked = new Set(selected);
+  for (const row of incoming) {
+    const key = entryKey(row);
+    const at = key ? next.findIndex((i) => entryKey(i) === key) : -1;
+    if (at >= 0) {
+      ticked.delete(next[at]!.key);
+      next[at] = row;
+    } else {
+      next.push(row);
+    }
+    ticked.add(row.key);
+  }
+  return { items: next, selected: next.filter((i) => ticked.has(i.key)).map((i) => i.key) };
+}
+
 export const actionsOf = (items: PendingItem[]): PendingAction[] =>
   items.flatMap((i) => i.actions ?? [i.action]);
 
@@ -621,9 +666,10 @@ export function heldResult(original: string, items: PendingItem[] = []): string 
       ? `The card now holds ${items.length} changes (changesOnCard). A yes from the user approves ALL of them, so ask ONE short question in Hebrew that names EVERY change on the card — none left out, removals and cancellations said plainly — and ends "לאשר הכל?". ` +
         'Example: "לבטל את ארוחת שישי ולהסיר יין ועוגה מהקניות? לאשר הכל?". Never ask about only some of them. ' +
         'Do NOT say anything is done, booked, added or deleted. If they approve, the app saves it all and tells you. ' +
-        'If they approve only part ("רק את הביטול", "בלי הקניות"), call drop_pending_changes with the rows they did NOT want, then ask again about what is left; never call confirm_changes for a partial answer.'
+        'If they approve only part ("רק את הביטול", "בלי הקניות"), call drop_pending_changes with the rows they did NOT want, then ask again about what is left; never call confirm_changes for a partial answer.' +
+        ' If they want part of it otherwise ("לא, את ירון יותר מאוחר"), do NOT cancel: call the tool again only for that entry — it replaces its row on the card, the rest stays — then ask once more about the whole card.'
       : 'Say in ONE short sentence what you prepared and ask them to approve it — they can tap Approve or say yes. ' +
         'Do NOT say it is done, booked, added or deleted. ' +
-        'If they say yes, call confirm_changes with approve: true; if no, call it with approve: false and ask what to change.',
+        'If they say yes, call confirm_changes with approve: true. If they want it otherwise ("לא, יותר מאוחר"), call the tool again with their change — it replaces the row on the card — and ask again; call confirm_changes with approve: false only when they drop it altogether.',
   });
 }

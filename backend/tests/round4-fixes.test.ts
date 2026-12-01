@@ -206,15 +206,18 @@ describe('a clash comes back as a whole plan, not a question', () => {
 
   it('the plan goes through in one turn: new entry with confirmedClash, then the move, no questions', async () => {
     const input = turn(snap([yaron, lunch]), { request: 'אליהו יותר דחוף, תקבעי אותו בתשע' });
-    const first = await run('create_event', eliyahu, input);
+    const first = await run('create_event', eliyahu, turn(snap([yaron, lunch])));
     const move = first.result.suggestedMove;
     const actions: VoiceAction[] = [];
 
+    // The server prepares both halves itself.
     const create = await run('create_event', { ...eliyahu, confirmedClash: true }, input, actions);
     expect(create.result.ok).toBe(true);
-    expect(actions.map((a) => a.tool)).toEqual(['create_event']);
+    expect(create.result.planPrepared).toBe(true);
+    expect(actions.map((a) => a.tool)).toEqual(['create_event', 'update_event']);
 
-    // The move names no hour and no entry of the user's own words — it is the plan.
+    // If she moves it herself as well (the older instruction), it replaces the
+    // same row rather than adding a second move.
     const { confirmedTime: _drop, ...bare } = move.updateArguments as Record<string, unknown>;
     const moved = await run('update_event', bare, input, actions);
     expect(moved.result.ok, JSON.stringify(moved.result)).toBe(true);
@@ -245,7 +248,8 @@ describe('a clash comes back as a whole plan, not a question', () => {
       actions,
     );
     expect(result.ok).toBe(false);
-    expect(actions.map((a) => a.tool)).toEqual(['create_event']);
+    // Only the plan: the new entry and Yaron (who was in the way) — never the dentist.
+    expect(actions.map((a) => a.arguments.id ?? a.tool)).toEqual(['create_event', 'yaron']);
   });
 
   it('a clash without confirmedClash is still not written', async () => {

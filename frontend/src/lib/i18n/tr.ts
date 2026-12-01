@@ -106,6 +106,7 @@ export const tr: Dict = {
   'form.description': 'Açıklama',
   'form.descriptionPlaceholder': 'Ürün lansmanı için yeni açılış sayfasını tasarla.',
   'form.startDate': 'Başlangıç Tarihi ve Saati',
+  'form.eventWhen': 'Başlangıç Tarihi ve Saati',
   'form.dueDate': 'Son Tarih ve Saati',
   'form.priority': 'Öncelik',
   'form.priority.low': 'Düşük',

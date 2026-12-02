@@ -1211,3 +1211,24 @@ in public it should be a written chat unless the user chooses to talk.
 - Remains: device check (iOS and Android) with the real server. In written
   mode Gemini still generates her voice (dropped on the phone), so the cost per
   turn is as in voice.
+
+### T17 — Human wording in notifications; "סיימתי" both ways
+DONE (branch `claude/planzi-round-4-tests-89brqo`; device check pending)
+
+Client request (02.12):
+- Notifications read like a form ("כדאי להתחיל לסגור", "פגישה עם אלירן מתחיל
+  עכשיו"). Now they name the meeting as a person would: "הגיע הזמן להתארגן
+  לפגישה שלך עם אלירן" (`forMeeting` in `meetingEnds.ts`), gender-neutral, in
+  he and en; other languages keep their own lines.
+- Ended early: the notice names an open task that fits the freed minutes
+  (overdue, then soonest, high priority first; length or 15 min) with a "move
+  to now" button.
+- Running late: a meeting not ended 15 min after its planned end, with the
+  next one within an hour and still ahead, gets "עדיין בפגישה עם …?" with
+  "לעדכן על עיכוב" (share sheet with a ready message) and "סיימתי". Kept in
+  step with every calendar write and at launch (`refreshLateNudges`).
+- Files: `frontend/src/lib/meetingEnds.ts`, `notificationActions.ts`,
+  `notifications.ts`, `api.ts`, `proactive.ts`, `App.tsx`, he/en strings.
+  Tests: `meeting-ends.test.ts`, `notification-actions.test.ts`.
+- Remains: device check with a real build. The late nudge also reaches users
+  who never press "סיימתי" whenever two meetings are back to back.

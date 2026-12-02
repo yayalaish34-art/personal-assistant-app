@@ -23,6 +23,7 @@ import { FeatureTour } from './src/components/FeatureTour';
 import { loadLanguage, isRTL, getLanguage, subscribeToLanguage } from './src/lib/i18n';
 import { getAppearance, loadAppearance, subscribeToAppearance } from './src/lib/appearance';
 import { configureOnce as configureNotifications, followSnoozedAlarm } from './src/lib/notifications';
+import { listenToNotificationActions } from './src/lib/notificationActions';
 import { handleAlarmHandoff } from './src/lib/alarms';
 import { syncLeaveActivity } from './src/lib/leaveActivity';
 import { refreshGeofences } from './src/lib/geofencing';
@@ -135,6 +136,10 @@ export default function App() {
   //   the alarm again (alarms.ts);
   // - the "time to leave" Live Activity can only be started with the app on
   //   screen, so this is when it appears for a meeting coming up.
+  // The buttons on a meeting's notifications: move a task to the freed
+  // minutes, tell the next meeting you're late, or end the meeting.
+  useEffect(() => listenToNotificationActions(), []);
+
   useEffect(() => {
     const onActive = () => {
       void handleAlarmHandoff(followSnoozedAlarm);

@@ -2,7 +2,8 @@ import * as TaskManager from 'expo-task-manager';
 import * as BackgroundFetch from 'expo-background-fetch';
 
 import { api, type Event, type Task } from './api';
-import { t } from './i18n';
+import { getLanguage, t } from './i18n';
+import { forMeeting } from './meetingEnds';
 import { refineLeaveRemindersWithTraffic, scheduleReminder } from './notifications';
 import { syncLeaveActivity } from './leaveActivity';
 import { refreshGeofences } from './geofencing';
@@ -181,12 +182,14 @@ TaskManager.defineTask(PROACTIVE_TASK, async () => {
           const body = travelMin > 0
             ? t('notify.morningGetReadyWithTravel', {
                 title: first.title,
+                for: forMeeting(first.title, getLanguage()),
                 time: firstTime,
                 travel: travelMin,
                 prep: prepMin,
               })
             : t('notify.morningGetReady', {
                 title: first.title,
+                for: forMeeting(first.title, getLanguage()),
                 time: firstTime,
                 prep: prepMin,
               });

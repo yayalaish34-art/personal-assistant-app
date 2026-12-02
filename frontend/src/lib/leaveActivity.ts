@@ -1,7 +1,8 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { AppState, Platform } from 'react-native';
 
-import { isRTL, t } from './i18n';
+import { getLanguage, isRTL, t } from './i18n';
+import { forMeeting } from './meetingEnds';
 import {
   nextLeaveMoment,
   pruneLeaveMoments,
@@ -38,14 +39,31 @@ type Running = {
 
 let factory: Factory | null | undefined;
 
+type WidgetsModule = {
+  createLiveActivity: (name: string, layout: unknown) => Factory;
+  addUserInteractionListener?: (fn: (e: { target: string }) => void) => { remove(): void };
+};
+let widgetsOverride: WidgetsModule | null = null;
+
+/** Tests only: stands in for expo-widgets, which is loaded with require and so out of a mock's reach. */
+export function __useWidgetsForTest(w: WidgetsModule): void {
+  widgetsOverride = w;
+  factory = undefined;
+}
+
+function widgetsModule(): WidgetsModule {
+  return widgetsOverride ?? (require('expo-widgets') as WidgetsModule);
+}
+
 function liveActivities(): Factory | null {
   if (factory !== undefined) return factory;
   if (Platform.OS !== 'ios') return (factory = null);
   try {
-    const widgets = require('expo-widgets') as {
-      createLiveActivity: (name: string, layout: unknown) => Factory;
-    };
-    const { leaveActivityLayout } = require('../widgets/LeaveActivity') as { leaveActivityLayout: unknown };
+    const widgets = widgetsModule();
+    // The layout runs in the widget extension, not here; a test's stand-in needs none.
+    const leaveActivityLayout = widgetsOverride
+      ? null
+      : (require('../widgets/LeaveActivity') as { leaveActivityLayout: unknown }).leaveActivityLayout;
     factory = widgets.createLiveActivity('LeaveActivity', leaveActivityLayout);
   } catch {
     // Expo Go, or a build from before the extension: no Live Activities.
@@ -151,9 +169,12 @@ function propsFor(m: LeaveMoment, now: number, from: number): LeaveActivityProps
   const place = m.place?.trim();
   return {
     rtl: isRTL(),
-    brand: 'PLANZI',
+    brand: 'Planzi',
     headline: late ? t('live.leaveNow') : t('live.leaveSoon'),
-    detail: place ? t('live.detailPlace', { title: m.title, place }) : m.title,
+    // "לפגישה שלך עם אלירן · רמת גן" — the meeting as a person says it.
+    detail: place
+      ? t('live.detailPlace', { title: m.title, for: forMeeting(m.title, getLanguage()), place })
+      : t('live.detail', { title: m.title, for: forMeeting(m.title, getLanguage()) }),
     caption: late
       ? t('live.startsAt', { time: hhmm(m.startsAt) })
       : m.travelMin
@@ -164,7 +185,60 @@ function propsFor(m: LeaveMoment, now: number, from: number): LeaveActivityProps
     leaveAt: m.leaveAt,
     late,
     goNow: t('live.goNow'),
+    barStart: t('live.barNow'),
+    barEnd: place ? t('live.meetingAt', { time: hhmm(m.startsAt), place }) : t('live.startsAt', { time: hhmm(m.startsAt) }),
+    onMyWay: t('live.onMyWay'),
+    snooze: t('live.snooze'),
   };
+}
+
+/** What "עוד 5 דק׳" adds to the leave moment. */
+const SNOOZE_MS = 5 * 60_000;
+
+/**
+ * The card's two buttons. "אני בדרך": the countdown has done its job — it
+ * goes, and does not come back for this meeting. "עוד 5 דק׳": the leave
+ * moment moves on five minutes (never past the meeting's start) and the
+ * countdown follows. Returns a stop function; a build without the widget
+ * extension gets a no-op.
+ */
+export function listenToLeaveActivityButtons(): () => void {
+  if (Platform.OS !== 'ios') return () => undefined;
+  let sub: { remove(): void } | null = null;
+  try {
+    const widgets = widgetsModule();
+    sub =
+      widgets.addUserInteractionListener?.((e) => {
+        void onLeaveButton(e.target);
+      }) ?? null;
+  } catch {
+    /* no extension in this build */
+  }
+  return () => sub?.remove();
+}
+
+/** Exported for tests: what a press on the card's button does. */
+export async function onLeaveButton(target: string): Promise<void> {
+  const shown = await readShown();
+  if (!shown) return;
+  const eventId = shown.moment.eventId;
+  if (target === 'leave-on-my-way') {
+    await forgetLeaveMoment(eventId);
+    await syncLeaveActivity();
+    return;
+  }
+  if (target === 'leave-snooze') {
+    await inTurn(async () => {
+      const all = await readMoments();
+      const m = all[eventId];
+      if (!m) return;
+      const later = Math.min(Math.max(m.leaveAt, Date.now()) + SNOOZE_MS, m.startsAt - 60_000);
+      if (later <= m.leaveAt) return;
+      all[eventId] = { ...m, leaveAt: later };
+      await writeMoments(all);
+    });
+    await syncLeaveActivity();
+  }
 }
 
 let syncing: Promise<void> | null = null;

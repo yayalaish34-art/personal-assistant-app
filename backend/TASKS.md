@@ -1232,3 +1232,21 @@ Client request (02.12):
   Tests: `meeting-ends.test.ts`, `notification-actions.test.ts`.
 - Remains: device check with a real build. The late nudge also reaches users
   who never press "סיימתי" whenever two meetings are back to back.
+
+### T18 — "Night and glass" design for the time-to-leave card
+DONE (branch `claude/planzi-round-4-tests-89brqo`; device check pending)
+
+Design chosen on 02.12 (direction 1, "לילה וזכוכית").
+- iOS Live Activity (`frontend/src/widgets/LeaveActivity.tsx`): dark card,
+  countdown in Planzi's sweep gradient, bar filling from the right in Hebrew,
+  "Planzi" with a clock mark, the meeting named as a person would ("לפגישה שלך
+  עם אלירן · רמת גן"), and two buttons: "אני בדרך" (takes the card down for
+  that meeting) and "עוד 5 דק׳" (moves the leave moment five minutes, never
+  past a minute before the start). Dynamic Island uses the same colours.
+- `leaveActivity.ts`: new props and wording ("יוצאים עכשיו", gender-neutral),
+  button handling via expo-widgets' user-interaction listener, wired in App.
+- Android: every reminder takes Planzi's blue accent (`color`); the shape of
+  an Android notification is the system's.
+- Tests: `leave-activity.test.ts`, `leave-activity-layout.test.ts`.
+- Remains: a device build to see it on the lock screen, and to confirm the
+  card's buttons reach the app when it is closed.

@@ -24,6 +24,7 @@ import { loadLanguage, isRTL, getLanguage, subscribeToLanguage } from './src/lib
 import { getAppearance, loadAppearance, subscribeToAppearance } from './src/lib/appearance';
 import { configureOnce as configureNotifications, followSnoozedAlarm } from './src/lib/notifications';
 import { listenToNotificationActions } from './src/lib/notificationActions';
+import { listenToLeaveActivityButtons } from './src/lib/leaveActivity';
 import { handleAlarmHandoff } from './src/lib/alarms';
 import { syncLeaveActivity } from './src/lib/leaveActivity';
 import { refreshGeofences } from './src/lib/geofencing';
@@ -139,6 +140,8 @@ export default function App() {
   // The buttons on a meeting's notifications: move a task to the freed
   // minutes, tell the next meeting you're late, or end the meeting.
   useEffect(() => listenToNotificationActions(), []);
+  // The two buttons on the "time to leave" card: on my way, five more minutes.
+  useEffect(() => listenToLeaveActivityButtons(), []);
 
   useEffect(() => {
     const onActive = () => {

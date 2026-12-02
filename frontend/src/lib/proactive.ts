@@ -4,6 +4,7 @@ import * as BackgroundFetch from 'expo-background-fetch';
 import { api, type Event, type Task } from './api';
 import { t } from './i18n';
 import { refineLeaveRemindersWithTraffic, scheduleReminder } from './notifications';
+import { syncLeaveActivity } from './leaveActivity';
 import { refreshGeofences } from './geofencing';
 import { storage, type Profile } from './storage';
 import { estimateTravelMinutes, eventPoint } from './travel';
@@ -133,6 +134,11 @@ TaskManager.defineTask(PROACTIVE_TASK, async () => {
       const { events } = await api.listEvents();
       await refineLeaveRemindersWithTraffic(events);
     } catch { /* never let housekeeping cost the nudges below */ }
+    // Takes the "time to leave" countdown off the lock screen once the meeting
+    // has started — ending one is allowed from the background, starting is not.
+    try {
+      await syncLeaveActivity();
+    } catch { /* same */ }
     try {
       await refreshGeofences();
     } catch { /* same */ }

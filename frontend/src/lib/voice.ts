@@ -18,6 +18,7 @@ import { sameItem } from './shopping';
 import { readRecurrence, wholeSeriesScope } from './series';
 import { extraRemindersFrom, readExtraReminders } from './prep';
 import { taskPriority } from './projects';
+import { readAlertLevel, type AlertLevel } from './alertLevel';
 import {
   addEntries,
   dropWaiting,
@@ -1028,6 +1029,16 @@ export interface BreakdownItem {
 
 const asString = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
 
+/**
+ * The alert level she set, as a field for the row — or nothing, when she set
+ * none. Only a level she was actually asked for travels: an absent one leaves
+ * the row as it was.
+ */
+function spokenAlertLevel(args: Record<string, unknown>): { alertLevel?: AlertLevel } {
+  const v = args.alertLevel;
+  return v === 'normal' || v === 'important' || v === 'alarm' ? { alertLevel: readAlertLevel(v) } : {};
+}
+
 /** Local YYYY-MM-DD, for a money entry the user gave no date for. */
 function localToday(): string {
   const d = new Date();
@@ -1091,6 +1102,8 @@ export async function applyActions(actions: VoiceAction[]): Promise<AppliedChang
             ...(asString(args.projectId) ? { projectId: asString(args.projectId)! } : {}),
             ...(dependsOn.length > 0 ? { dependsOn } : {}),
             ...(minutes > 0 ? { durationMinutes: minutes } : {}),
+            // "Make it an alarm": how hard the reminder rings, only when she was asked.
+            ...spokenAlertLevel(args),
             updatedAt: new Date().toISOString(),
           });
           applied.push({
@@ -1111,6 +1124,7 @@ export async function applyActions(actions: VoiceAction[]): Promise<AppliedChang
           if (asString(args.title)) patch.title = asString(args.title);
           if ('dueAt' in args) patch.dueAt = args.dueAt === null ? null : isoOrUndefined(args.dueAt);
           if (asString(args.notes)) patch.notes = asString(args.notes);
+          Object.assign(patch, spokenAlertLevel(args));
           // She sometimes restates a value she was not asked to change; writing
           // it back would bump updatedAt for nothing.
           if (!changesAnything(before as unknown as Record<string, unknown>, patch)) break;
@@ -1126,6 +1140,7 @@ export async function applyActions(actions: VoiceAction[]): Promise<AppliedChang
                   title: before.title,
                   notes: before.notes,
                   dueAt: before.dueAt,
+                  ...('alertLevel' in patch ? { alertLevel: readAlertLevel(before.alertLevel) } : {}),
                   cascade,
                 })
                 .then(() => undefined),
@@ -1421,6 +1436,7 @@ export async function applyActions(actions: VoiceAction[]): Promise<AppliedChang
               note: asString(args.note) ?? null,
               location: asString(args.location)?.trim() || null,
               reminderMinutesBefore: lead ?? 15,
+              ...spokenAlertLevel(args),
               recurrence,
               occurrences,
               updatedAt: new Date().toISOString(),
@@ -1446,6 +1462,7 @@ export async function applyActions(actions: VoiceAction[]): Promise<AppliedChang
             startsAt,
             ...(isoOrUndefined(args.endsAt) ? { endsAt: isoOrUndefined(args.endsAt)! } : {}),
             reminderMinutesBefore: 15,
+            ...spokenAlertLevel(args),
             updatedAt: new Date().toISOString(),
           });
           applied.push({
@@ -1482,6 +1499,7 @@ export async function applyActions(actions: VoiceAction[]): Promise<AppliedChang
           } else if (endsAt) {
             patch.endsAt = endsAt;
           }
+          Object.assign(patch, spokenAlertLevel(args));
           if (!changesAnything(before as unknown as Record<string, unknown>, patch)) break;
           // One occurrence, unless she said the change is for the whole series:
           // then this one and every later one move or change together.
@@ -1506,6 +1524,7 @@ export async function applyActions(actions: VoiceAction[]): Promise<AppliedChang
                   note: before.note,
                   startsAt: before.startsAt,
                   endsAt: before.endsAt,
+                  ...('alertLevel' in patch ? { alertLevel: readAlertLevel(before.alertLevel) } : {}),
                 })
                 .then(() => undefined),
           });

@@ -119,6 +119,8 @@ const DISPLAY_TOOLS = new Set([
 ]);
 
 export type VoiceState =
+  /** Written chat with nothing on its way: the box is open for the next line. */
+  | 'ready'
   | 'starting'
   | 'listening'
   | 'thinking'
@@ -203,8 +205,22 @@ const SCREEN_BUSY_MS = 4_000;
 /** How long the thread on screen waits to settle before it is written down. */
 const LINES_SAVE_MS = 800;
 
+/**
+ * How the conversation is held. Written is the default every time the screen
+ * opens: the user types and reads, the microphone is never opened and she is
+ * never heard — so it can be used at work or on a bus without anyone around
+ * hearing either side. Out loud is a choice made each time, with the button.
+ */
+export type ConversationMode = 'text' | 'voice';
+
 export interface VoiceSession {
   state: VoiceState;
+  /** Written (the default) or out loud. */
+  mode: ConversationMode;
+  /** Opens a spoken conversation on the same thread: mic on, her voice on. */
+  startVoice: () => void;
+  /** Back to writing: the mic closes and she goes quiet; the thread stays. */
+  stopVoice: () => void;
   lines: Line[];
   /** 0–1, for the orb. Follows the mic while listening and her voice while she speaks. */
   level: number;
@@ -263,7 +279,10 @@ export function useVoiceSession(options: {
 }): VoiceSession {
   const { userName, onChanged } = options;
 
-  const [state, setState] = useState<VoiceState>('starting');
+  const [state, setState] = useState<VoiceState>('ready');
+  const [mode, setModeState] = useState<ConversationMode>('text');
+  /** The mode for the effect and the callbacks, which outlive a render. */
+  const modeRef = useRef<ConversationMode>('text');
   const [lines, setLines] = useState<Line[]>([]);
   const [level, setLevel] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -287,7 +306,7 @@ export function useVoiceSession(options: {
   const sessionRef = useRef<LiveSession | null>(null);
   /** Set once the screen is going away or the session was ended on purpose. */
   const doneRef = useRef(false);
-  const stateRef = useRef<VoiceState>('starting');
+  const stateRef = useRef<VoiceState>('ready');
   /**
    * The lines being written down as they are spoken: utterance or reply
    * number → the line on screen and its place in the saved history. A spoken
@@ -649,7 +668,9 @@ export function useVoiceSession(options: {
             ? t('voice.notConfigured')
             : `${t('voice.hiccup')}\n⚠️ ${message}`,
       );
-      setPhase('stopped');
+      // Written: the box stays open, and the next line typed tries again.
+      // There is no spoken conversation to "start again".
+      setPhase(modeRef.current === 'text' ? 'ready' : 'stopped');
     },
     [notice, setPhase],
   );
@@ -685,15 +706,21 @@ export function useVoiceSession(options: {
       });
 
     (async () => {
-      promptingRef.current += 1;
-      const mic = await requestMicrophone().finally(promptDone);
-      if (cancelled) return;
-      if (mic !== 'granted') {
-        setPhase('unavailable');
-        // No error for a build without the native module: the screen says
-        // that case on its own. A refusal is the user's to undo.
-        setError(mic === 'unavailable' ? null : 'microphone');
-        return;
+      // Written: the microphone is not asked for, let alone opened.
+      const aloud = modeRef.current === 'voice';
+      if (aloud) {
+        promptingRef.current += 1;
+        const mic = await requestMicrophone().finally(promptDone);
+        if (cancelled) return;
+        if (mic !== 'granted') {
+          // No voice without the mic, but the written chat still works: back
+          // to it, with a word on why. A refusal is the user's to undo.
+          modeRef.current = 'text';
+          setModeState('text');
+          if (mic !== 'unavailable') notice(t('voice.micDenied'));
+          setPhase('ready');
+          return;
+        }
       }
 
       // Pick the thread back up if there is a recent one. Only a conversation
@@ -714,6 +741,13 @@ export function useVoiceSession(options: {
           kept && kept.length > 0 ? kept : earlier.map((m) => ({ id: uuid(), role: m.role, text: m.content }));
         savedLinesRef.current = shown;
         setLines(shown);
+      }
+
+      // Written and nothing to send yet: no conversation is opened until the
+      // first line is typed — nothing is spent while the screen is only read.
+      if (!aloud && !pendingRef.current) {
+        setPhase('ready');
+        return;
       }
 
       setPhase('starting');
@@ -738,7 +772,9 @@ export function useVoiceSession(options: {
               if (!doneRef.current) spoken('assistant', `a${runId}:${n}`, text, phase !== 'open');
             },
             onPhase: (phase) => {
-              if (!doneRef.current) setPhase(phase);
+              if (doneRef.current) return;
+              // Written: "listening" means the box is free for the next line.
+              setPhase(!aloud && phase === 'listening' ? 'ready' : phase);
             },
             onToolCall: (name, args) => runToolRef.current(name, args),
             onDeleteHeld: (titles) => {
@@ -757,10 +793,13 @@ export function useVoiceSession(options: {
                 fail(error);
                 return;
               }
-              setPhase('stopped');
+              // A written chat that went quiet is not over: the next line
+              // typed opens a new connection on the same thread.
+              setPhase(aloud ? 'stopped' : 'ready');
             },
           },
           getVoiceLanguage(),
+          { audio: aloud },
         );
 
         // `doneRef` too: the app may have gone to the background while the
@@ -772,13 +811,13 @@ export function useVoiceSession(options: {
         }
         sessionRef.current = session;
         session.setMuted(typingRef.current);
-        setPhase('listening');
+        setPhase(aloud ? 'listening' : 'ready');
 
         const typed = pendingRef.current;
         pendingRef.current = null;
         if (typed) {
           session.sendText(typed);
-        } else if (earlier.length === 0) {
+        } else if (aloud && earlier.length === 0) {
           session.sendText(SESSION_START);
         }
       } catch (e) {
@@ -804,9 +843,10 @@ export function useVoiceSession(options: {
         return;
       }
       // Ended by the user, failed, or never allowed the mic: nothing to stop,
-      // and nothing to reopen on the way back.
+      // and nothing to reopen on the way back. A written chat with no
+      // connection open has nothing to stop either.
       if (doneRef.current || stateRef.current === 'stopped' || stateRef.current === 'unavailable') return;
-      backgroundedRef.current = true;
+      if (!sessionRef.current && stateRef.current === 'ready') return;
       // Whatever was said so far, a reply cut off half way included, and the
       // cards beside it.
       saveUnsaved();
@@ -815,7 +855,12 @@ export function useVoiceSession(options: {
       const session = sessionRef.current;
       sessionRef.current = null;
       void session?.close().catch(() => undefined);
-      setPhase('stopped');
+      // Coming back is a written chat again: the mic is opened only by the
+      // user's own tap, never by returning to the app. Nothing reopens until
+      // the next line is typed (send restarts the conversation then).
+      modeRef.current = 'text';
+      setModeState('text');
+      setPhase('ready');
     }
 
     return () => {
@@ -902,6 +947,29 @@ export function useVoiceSession(options: {
   const restartRef = useRef(restart);
   restartRef.current = restart;
 
+  /** Switches between written and out loud. The thread carries on either way. */
+  const switchMode = useCallback(
+    (next: ConversationMode) => {
+      if (modeRef.current === next) return;
+      sessionRef.current?.hush();
+      modeRef.current = next;
+      setModeState(next);
+      if (next === 'text') {
+        // Closing the spoken conversation: the effect's cleanup shuts the mic
+        // and the line; the written chat reopens one on the next line typed.
+        doneRef.current = false;
+        setError(null);
+        setPhase('ready');
+        setRunId((n) => n + 1);
+        return;
+      }
+      restart();
+    },
+    [restart, setPhase],
+  );
+  const startVoice = useCallback(() => switchMode('voice'), [switchMode]);
+  const stopVoice = useCallback(() => switchMode('text'), [switchMode]);
+
   const setTyping = useCallback((typing: boolean) => {
     typingRef.current = typing;
     // Closing the keyboard does not cut short a pause from a tap.
@@ -918,8 +986,12 @@ export function useVoiceSession(options: {
       if (!said) return;
       // Typing while she talks means the user is done listening.
       hush();
-      newRequest(`typed:${uuid()}`);
+      const key = `typed:${uuid()}`;
+      newRequest(key);
       say('user', said);
+      // A typed "כן" / "לא" to a waiting card is read by the app the same way a
+      // spoken one is: the card is settled here, not left to her.
+      voiceAnswerRef.current(key, said);
       const session = sessionRef.current;
       if (session) {
         session.sendText(said);
@@ -928,7 +1000,7 @@ export function useVoiceSession(options: {
       }
       // No conversation open: open one, and this line is what it starts with.
       pendingRef.current = said;
-      if (stateRef.current === 'stopped') restart();
+      if (stateRef.current === 'stopped' || stateRef.current === 'ready') restart();
     },
     [hush, newRequest, restart, say, setPhase],
   );
@@ -1331,8 +1403,8 @@ export function useVoiceSession(options: {
         lastVoiceAnswerRef.current = { at: Date.now(), result };
         sessionRef.current?.sendContext(
           yes
-            ? `[APP] The user agreed out loud and the app saved it: ${(done?.saved ?? []).join('; ')}. Confirm in a few words. Do not call confirm_changes.`
-            : '[APP] The user said no out loud; nothing was saved. Ask briefly what to change. Do not call confirm_changes.',
+            ? `[APP] The user agreed and the app saved it: ${(done?.saved ?? []).join('; ')}. Confirm in a few words. Do not call confirm_changes.`
+            : '[APP] The user said no; nothing was saved. Ask briefly what to change. Do not call confirm_changes.',
         );
       })();
     }, ANSWER_SETTLE_MS);
@@ -1503,6 +1575,9 @@ export function useVoiceSession(options: {
 
   return {
     state,
+    mode,
+    startVoice,
+    stopVoice,
     lines,
     level,
     error,

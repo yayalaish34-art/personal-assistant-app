@@ -550,6 +550,8 @@ export const en = {
   // Shared
   'today.planned': 'Planned for today',
   'assistant.send': 'Send',
+  'assistant.voiceStart': 'Voice conversation',
+  'assistant.voiceStop': 'Back to typing',
   'form.editTask': 'Edit Task',
   'form.editEvent': 'Edit Event',
   'form.endTime': 'End time',

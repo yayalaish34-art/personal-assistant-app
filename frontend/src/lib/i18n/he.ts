@@ -535,6 +535,8 @@ export const he: Dict = {
 
   'today.planned': 'מתוכנן להיום',
   'assistant.send': 'שליחה',
+  'assistant.voiceStart': 'שיחה קולית',
+  'assistant.voiceStop': 'חזרה לכתיבה',
   'form.editTask': 'עריכת משימה',
   'form.editEvent': 'עריכת אירוע',
   'form.endTime': 'שעת סיום',

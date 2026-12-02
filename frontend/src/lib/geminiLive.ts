@@ -218,14 +218,27 @@ export class LiveSession {
     private readonly cb: LiveCallbacks,
     /** The conversation's language code ("he"), for telling noise from words. */
     private readonly language: string,
+    /**
+     * Out loud (mic open, her voice played) or written only. Written is the
+     * chat the user types in: the microphone is never opened and nothing is
+     * played, so nobody around hears either side. Her words still arrive as
+     * the transcript of her reply, and every tool works the same.
+     */
+    private readonly audio: boolean,
   ) {}
 
-  /** Opens the conversation: audio first, then the socket. Rejects if either fails. */
-  static async start(tickets: TicketSource, cb: LiveCallbacks, language: string): Promise<LiveSession> {
-    const session = new LiveSession(tickets, cb, language);
+  /** Opens the conversation: audio first (if spoken), then the socket. Rejects if either fails. */
+  static async start(
+    tickets: TicketSource,
+    cb: LiveCallbacks,
+    language: string,
+    options: { audio?: boolean } = {},
+  ): Promise<LiveSession> {
+    const session = new LiveSession(tickets, cb, language, options.audio !== false);
     try {
       const ticket = await tickets();
-      await session.startAudio(ticket);
+      if (session.audio) await session.startAudio(ticket);
+      else session.outputRate = ticket.outputRate;
       await session.connect(ticket);
       return session;
     } catch (e) {
@@ -495,7 +508,7 @@ export class LiveSession {
     if (!this.replyOpen) return;
     this.replyOpen = false;
     let text = this.agentText.trim();
-    if (state === 'cut' && this.replyAudioSec > 0) {
+    if (state === 'cut' && this.audio && this.replyAudioSec > 0) {
       const played = (Date.now() - this.replyStartedAt) / 1000;
       text = trimTo(text, Math.max(0, played / this.replyAudioSec));
     }
@@ -574,6 +587,9 @@ export class LiveSession {
       if (this.replyAudioSec === 0) this.replyStartedAt = Math.max(Date.now(), this.playUntil);
       // 16-bit mono: two bytes a sample, four base64 characters per three bytes.
       this.replyAudioSec += (data.length * 3) / 4 / 2 / this.outputRate;
+      // Written only: her voice is dropped here, never played. The reply is
+      // shown from its transcript below.
+      if (!this.audio) continue;
       this.play(data);
       this.setPhase('speaking');
     }

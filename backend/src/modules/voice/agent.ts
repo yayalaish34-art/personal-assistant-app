@@ -6749,7 +6749,7 @@ async function reviewProposedTime(
         const newSpoken = spokenField(language, timeZone, startsAt).spoken;
         const sentence =
           language === 'he'
-            ? `${proposed.title}${newSpoken ? ` ב${newSpoken}` : ''}, ו${move.title} עובר ל${move.sameDay ? '' : `${move.weekday ?? ''} ב`}${move.spoken ?? move.when}. לאשר הכל?`
+            ? `${proposed.title}${newSpoken ? ` ב${newSpoken}` : ''}, ואת ${move.title} אני מזיזה ל${move.sameDay ? '' : `${move.weekday ?? ''} ב`}${move.spoken ?? move.when}. לאשר הכל?`
             : undefined;
         return {
           action: booked,

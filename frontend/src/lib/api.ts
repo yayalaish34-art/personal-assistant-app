@@ -4,6 +4,7 @@ import {
   cancelAllReminders,
   cancelReminder,
   fireFreedTimeNotice,
+  refreshLateNudges,
   scheduleEventReminder,
   scheduleTaskReminder,
 } from './notifications';
@@ -88,6 +89,30 @@ async function readList<T>(key: string): Promise<T[]> {
 
 async function writeList<T>(key: string, rows: T[]): Promise<void> {
   await AsyncStorage.setItem(key, JSON.stringify(rows));
+  // Any change to the calendar can add or drop a "still in the meeting?"
+  // nudge (a meeting ended, moved or deleted, a next one added): one place
+  // that sees every write, so none is missed.
+  if (key === KEYS.events) lateNudgesSoon();
+}
+
+let lateTimer: ReturnType<typeof setTimeout> | null = null;
+/** Recomputes the late nudges once the burst of writes is over. */
+function lateNudgesSoon(): void {
+  if (lateTimer) clearTimeout(lateTimer);
+  lateTimer = setTimeout(() => {
+    lateTimer = null;
+    void refreshLateNudgesNow();
+  }, 400);
+}
+
+/** The late nudges for the calendar as it is stored. Also called at launch. */
+export async function refreshLateNudgesNow(): Promise<void> {
+  try {
+    const rows = await readList<Event>(KEYS.events);
+    await refreshLateNudges(rows);
+  } catch {
+    /* best effort: a missed nudge, never a failed save */
+  }
 }
 
 /** Kept so screens can keep catching a typed error. */
@@ -1594,12 +1619,15 @@ export const api = {
         )
         .sort((a, b) => Date.parse(a.startsAt) - Date.parse(b.startsAt))[0];
 
-      void fireFreedTimeNotice({
-        endedAtMs: endedMs,
-        scheduledEndMs,
-        nextStartsAt: upcoming ? new Date(upcoming.startsAt) : null,
-        nextTitle: upcoming?.title ?? null,
-      });
+      void readList<Task>(KEYS.tasks).then((tasks) =>
+        fireFreedTimeNotice({
+          endedAtMs: endedMs,
+          scheduledEndMs,
+          nextStartsAt: upcoming ? new Date(upcoming.startsAt) : null,
+          nextTitle: upcoming?.title ?? null,
+          tasks,
+        }),
+      ).catch(() => undefined);
     }
 
     return rows[i];

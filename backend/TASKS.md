@@ -1187,3 +1187,48 @@ in Hebrew), and on an older iPhone (falls back to important).
 Android: the alarm package adds USE_FULL_SCREEN_INTENT and a special-use
 foreground service, which Google Play reviews; not an issue until an Android
 release.
+
+### T16 — Written chat by default, voice by choice
+DONE (branch `claude/planzi-round-4-tests-89brqo`)
+
+Client request (02.12): the assistant spoke by default; for privacy at work and
+in public it should be a written chat unless the user chooses to talk.
+
+- Every time the assistant screen opens it is a written chat: no microphone
+  permission asked, no mic opened, nothing played. Her reply is shown from the
+  transcript of the same Gemini Live agent (same tools, same approval card), so
+  both modes behave alike. The connection opens on the first line typed.
+- A mic button beside the text box opens the spoken conversation (the orb, as
+  before) on the same thread; "חזרה לכתיבה" under the orb goes back.
+- Leaving the app closes either mode; coming back is a written chat again —
+  the mic is never reopened without a tap. A denied mic falls back to writing.
+- A typed "כן"/"לא" settles a waiting card the same way a spoken one does.
+- Files: `frontend/src/lib/geminiLive.ts` (`audio` option), `useVoiceSession.ts`
+  (`mode`, `startVoice`, `stopVoice`, state `ready`), `AssistantScreen.tsx`,
+  he/en strings. Test: `backend/tests/chat-mode.test.ts` (fake socket and audio:
+  written mode never records or plays). Checked in a web build with requests
+  stubbed: opening and typing request no mic; the voice button does.
+- Remains: device check (iOS and Android) with the real server. In written
+  mode Gemini still generates her voice (dropped on the phone), so the cost per
+  turn is as in voice.
+
+### T17 — Human wording in notifications; "סיימתי" both ways
+DONE (branch `claude/planzi-round-4-tests-89brqo`; device check pending)
+
+Client request (02.12):
+- Notifications read like a form ("כדאי להתחיל לסגור", "פגישה עם אלירן מתחיל
+  עכשיו"). Now they name the meeting as a person would: "הגיע הזמן להתארגן
+  לפגישה שלך עם אלירן" (`forMeeting` in `meetingEnds.ts`), gender-neutral, in
+  he and en; other languages keep their own lines.
+- Ended early: the notice names an open task that fits the freed minutes
+  (overdue, then soonest, high priority first; length or 15 min) with a "move
+  to now" button.
+- Running late: a meeting not ended 15 min after its planned end, with the
+  next one within an hour and still ahead, gets "עדיין בפגישה עם …?" with
+  "לעדכן על עיכוב" (share sheet with a ready message) and "סיימתי". Kept in
+  step with every calendar write and at launch (`refreshLateNudges`).
+- Files: `frontend/src/lib/meetingEnds.ts`, `notificationActions.ts`,
+  `notifications.ts`, `api.ts`, `proactive.ts`, `App.tsx`, he/en strings.
+  Tests: `meeting-ends.test.ts`, `notification-actions.test.ts`.
+- Remains: device check with a real build. The late nudge also reaches users
+  who never press "סיימתי" whenever two meetings are back to back.

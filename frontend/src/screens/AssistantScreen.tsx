@@ -21,7 +21,7 @@ import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import * as Haptics from 'expo-haptics';
 import { LinearGradient } from 'expo-linear-gradient';
 import Svg, { Circle, Path } from 'react-native-svg';
-import { Trash2, X, Mic, Undo2, RotateCcw, Send, CheckCheck, Check, Clock, ArrowUpRight, ArrowDownLeft, Sun, Cloud, CloudRain, CloudLightning, Snowflake, CloudSun, Wind, CloudFog, TrendingUp, TrendingDown, Minus, Star, CalendarDays, ListTodo, ShoppingCart, Wallet, MapPin, Navigation, CalendarClock, HandCoins, Bell } from 'lucide-react-native';
+import { Trash2, X, Mic, Keyboard, Undo2, RotateCcw, Send, CheckCheck, Check, Clock, ArrowUpRight, ArrowDownLeft, Sun, Cloud, CloudRain, CloudLightning, Snowflake, CloudSun, Wind, CloudFog, TrendingUp, TrendingDown, Minus, Star, CalendarDays, ListTodo, ShoppingCart, Wallet, MapPin, Navigation, CalendarClock, HandCoins, Bell } from 'lucide-react-native';
 
 import { Glow } from '../components/ui';
 import { api } from '../lib/api';
@@ -314,12 +314,12 @@ function Orbit({ spin }: { spin: Animated.AnimatedInterpolation<string> }) {
 }
 
 /**
- * The assistant, out loud.
+ * The assistant: a written chat by default, out loud on request.
  *
- * She opens the conversation, listens, does what she is asked, and answers.
- * The one control that matters is the orb: tap it to say you are finished
- * talking, or to cut in while she is speaking. Typing is there for a noisy
- * room, not as the way in.
+ * Every time the screen opens it is a chat — type, read, nothing heard by
+ * anyone around and no microphone open. The mic button beside the text box
+ * opens a spoken conversation on the same thread (the orb, as before); the
+ * keyboard button under the orb goes back to writing.
  */
 export default function AssistantScreen() {
   const navigation = useNavigation<Nav>();
@@ -359,7 +359,7 @@ export default function AssistantScreen() {
   const money = (n: number) => formatMoney(n, currency, locale());
 
   const {
-    state, lines, level, error, undoable,
+    state, mode, startVoice, stopVoice, lines, level, error, undoable,
     toggle, send, chooseTime, chooseCard, checkItem, settleDebt, undoLast, startOver, restart, end,
     toggleDeletePick, deletePicked, undoDeleted,
     setPrepReminders,
@@ -1383,8 +1383,13 @@ export default function AssistantScreen() {
         </PopIn>
       ) : null}
 
-      {/* ── The orb, in its own weather ── (out of the way while typing) */}
-      {typing ? null : (
+      {/* Written: a quiet word while she works, where the orb would be. */}
+      {mode === 'text' && (state === 'thinking' || state === 'starting') ? (
+        <Text style={styles.textStatus}>{t('voice.thinking')}</Text>
+      ) : null}
+
+      {/* ── The orb, in its own weather ── (spoken only; out of the way while typing) */}
+      {mode !== 'voice' || typing ? null : (
         <>
           <Entrance delay={70} from={20} style={styles.stage}>
             <Waveform near={nearWave} far={farWave} width={width} />
@@ -1438,6 +1443,20 @@ export default function AssistantScreen() {
               <Text style={styles.caption}>{caption}</Text>
               {hint ? <Text style={styles.hint}>{hint}</Text> : null}
             </Entrance>
+            {/* Back to writing: the mic closes and she goes quiet. */}
+            <Pressable
+              onPress={() => {
+                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                animateLayout();
+                stopVoice();
+              }}
+              style={styles.modeBtn}
+              accessibilityRole="button"
+              accessibilityLabel={t('assistant.voiceStop')}
+            >
+              <Keyboard color={VOICE.accent} size={16} strokeWidth={2.3} />
+              <Text style={styles.modeText}>{t('assistant.voiceStop')}</Text>
+            </Pressable>
           </Entrance>
         </>
       )}
@@ -1468,6 +1487,22 @@ export default function AssistantScreen() {
             onBlur={() => setFocused(false)}
             editable={state !== 'unavailable' || error === 'microphone'}
           />
+          {mode === 'text' && !draft.trim() ? (
+            // Out loud, on purpose: only this button opens the microphone.
+            <Pressable
+              onPress={() => {
+                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                composerRef.current?.blur();
+                animateLayout();
+                startVoice();
+              }}
+              style={styles.sendBtn}
+              accessibilityRole="button"
+              accessibilityLabel={t('assistant.voiceStart')}
+            >
+              <Mic color={VOICE.accent} size={18} strokeWidth={2.2} />
+            </Pressable>
+          ) : null}
           <Pressable
             onPress={submitDraft}
             disabled={!draft.trim()}
@@ -2037,6 +2072,22 @@ const styles = themed(() =>
      */
     sendFill: { borderRadius: 22, backgroundColor: VOICE.me },
     sendGlyphRTL: { transform: [{ scaleX: -1 }] },
+
+    /** "Back to writing", under the orb. */
+    modeBtn: {
+      ...edge,
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 8,
+      alignSelf: 'center',
+      marginTop: spacing.sm,
+      backgroundColor: VOICE.chrome,
+      borderRadius: 100,
+      paddingHorizontal: 16,
+      paddingVertical: 9,
+    },
+    modeText: { fontSize: 14, ...font(700), color: VOICE.accent },
+    textStatus: { fontSize: 14, ...font(500), color: VOICE.meta, textAlign: 'center', marginTop: spacing.xs },
 
     restartBtn: {
       ...edge,

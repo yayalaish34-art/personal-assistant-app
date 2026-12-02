@@ -11,6 +11,7 @@
 // All of it is plain functions over strings and Dates in the device's own
 // time zone: no React Native imports, so the backend's tests run this file.
 
+import type { AlertLevel } from './alertLevel';
 import type { ExtraReminder } from './prep';
 
 /** How a series repeats. `time` and `durationMinutes` are shared by every occurrence. */
@@ -34,6 +35,8 @@ export interface SeriesDef {
   note: string | null;
   location: string | null;
   reminderMinutesBefore: number | null;
+  /** How hard its reminders ring (alertLevel.ts). Absent is normal. */
+  alertLevel?: AlertLevel;
   recurrence: Recurrence;
   /** Local YYYY-MM-DD: occurrences exist for every date up to this one. */
   generatedThrough: string;
@@ -46,6 +49,7 @@ export interface SeriesRow {
   note?: string | null;
   location?: string | null;
   reminderMinutesBefore?: number | null;
+  alertLevel?: AlertLevel;
   startsAt: string;
   endsAt: string;
   seriesId?: string;
@@ -183,6 +187,7 @@ export function deriveMissingDefs(defs: SeriesDef[], rows: SeriesRow[]): SeriesD
     note: r.note ?? null,
     location: r.location ?? null,
     reminderMinutesBefore: r.reminderMinutesBefore ?? null,
+    ...(r.alertLevel && r.alertLevel !== 'normal' ? { alertLevel: r.alertLevel } : {}),
     recurrence: r.recurrence!,
     generatedThrough: dayKey(new Date(r.startsAt)),
   }));
@@ -280,6 +285,8 @@ export interface EventEdit {
   startsAt?: string;
   endsAt?: string;
   reminderMinutesBefore?: number | null;
+  /** How hard its reminders ring (alertLevel.ts). */
+  alertLevel?: AlertLevel;
   /** Set by the assistant's reminders tool, not by the form. */
   extraReminders?: ExtraReminder[];
 }
@@ -310,6 +317,11 @@ export function planSeriesEdit(
   if (edit.location !== undefined && !sameText(edit.location, before.location)) carried.location = edit.location;
   if (edit.reminderMinutesBefore !== undefined && !sameText(edit.reminderMinutesBefore, before.reminderMinutesBefore)) {
     carried.reminderMinutesBefore = edit.reminderMinutesBefore;
+  }
+  // Absent and "normal" are the same level: opening the form and saving must
+  // not count as a change to every occurrence.
+  if (edit.alertLevel !== undefined && (edit.alertLevel ?? 'normal') !== (before.alertLevel ?? 'normal')) {
+    carried.alertLevel = edit.alertLevel;
   }
 
   let newTime: string | undefined;

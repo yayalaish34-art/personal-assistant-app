@@ -7,7 +7,7 @@ import {
 } from '@react-navigation/native';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
-import { View } from 'react-native';
+import { AppState, View } from 'react-native';
 import {
   useFonts,
   Urbanist_400Regular,
@@ -22,7 +22,9 @@ import OnboardingScreen from './src/screens/OnboardingScreen';
 import { FeatureTour } from './src/components/FeatureTour';
 import { loadLanguage, isRTL, getLanguage, subscribeToLanguage } from './src/lib/i18n';
 import { getAppearance, loadAppearance, subscribeToAppearance } from './src/lib/appearance';
-import { configureOnce as configureNotifications } from './src/lib/notifications';
+import { configureOnce as configureNotifications, followSnoozedAlarm } from './src/lib/notifications';
+import { handleAlarmHandoff } from './src/lib/alarms';
+import { syncLeaveActivity } from './src/lib/leaveActivity';
 import { refreshGeofences } from './src/lib/geofencing';
 import { startLocationTracking } from './src/lib/location';
 import { registerProactiveTask } from './src/lib/proactive';
@@ -126,6 +128,23 @@ export default function App() {
     // the user has already granted foreground location. The voice session
     // calls the asking variant later; the module is idempotent.
     void startLocationTracking({ requireExistingPermission: true }).catch(() => undefined);
+  }, []);
+
+  // On launch and on every return to the screen:
+  // - an alarm's "snooze 5 minutes" opens the app, and the app is what sets
+  //   the alarm again (alarms.ts);
+  // - the "time to leave" Live Activity can only be started with the app on
+  //   screen, so this is when it appears for a meeting coming up.
+  useEffect(() => {
+    const onActive = () => {
+      void handleAlarmHandoff(followSnoozedAlarm);
+      void syncLeaveActivity();
+    };
+    onActive();
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') onActive();
+    });
+    return () => sub.remove();
   }, []);
 
   const [fontsLoaded] = useFonts({

@@ -16,6 +16,10 @@
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.yayalaish34art.personalassistant",
+      "appleTeamId": "GKAN334Q38",
+      "entitlements": {
+        "com.apple.developer.usernotifications.time-sensitive": true
+      },
       "infoPlist": {
         "ITSAppUsesNonExemptEncryption": false,
         "NSMicrophoneUsageDescription": "The assistant needs the microphone to hear what you say.",
@@ -75,6 +79,19 @@
             "android.permission.RECORD_AUDIO",
             "android.permission.MODIFY_AUDIO_SETTINGS"
           ]
+        }
+      ],
+      [
+        "react-native-alarm-scheduler",
+        {
+          "alarmKitUsageDescription": "Planzi rings like an alarm clock for the reminders you mark as alarms, even when the phone is on silent."
+        }
+      ],
+      [
+        "expo-widgets",
+        {
+          "bundleIdentifier": "com.yayalaish34art.personalassistant.ExpoWidgetsTarget",
+          "groupIdentifier": "group.com.yayalaish34art.personalassistant"
         }
       ]
     ],

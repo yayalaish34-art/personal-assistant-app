@@ -520,6 +520,14 @@ Response `200`:
   `check_shopping_item` · `remove_shopping_item` · `add_money_entry` ·
   `delete_money_entry` · `add_debt` · `settle_debt`. Times are ISO-8601 with an
   explicit offset.
+- `create_task`, `update_task`, `create_event` and `update_event` may carry
+  **`alertLevel`** — `normal` · `important` · `alarm` — how hard the reminder
+  rings on the phone (*added 2026-12-01, not breaking*). Present only when the
+  user asked for it ("make it an alarm", "an important reminder"); absent
+  means leave the row's level as it is. Any other value is refused by the
+  server. `important` is an iOS Time Sensitive notification; `alarm` is a real
+  alarm (AlarmKit on iOS 26+, an alarm-clock alarm on Android), falling back to
+  `important` where the phone can't set one.
 - `find_free_time` is a **question, not a change**, and never appears in
   `actions`. The server answers it inside the turn and the client has nothing
   to apply. It exists because free time cannot be read off the agenda: an entry

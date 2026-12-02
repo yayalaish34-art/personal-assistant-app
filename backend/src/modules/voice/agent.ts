@@ -104,6 +104,20 @@ const PLACE_WORDS_HELP =
 const CONFIRMED_CLASH_HELP =
   'Set true when another task or event is at that time and the user explicitly wants THIS one there anyway — they said it is more urgent / more important, or to put it there, or to move the other one — and you are preparing the whole plan: this entry here AND the other entry moved to the free slot the clash result suggested (suggestedMove), all on the approval card. Never set it when the user said nothing about the clash.';
 
+/**
+ * How hard the reminder rings on the phone (frontend/src/lib/alertLevel.ts).
+ * Only ever what the user asked for: a reminder that suddenly rings like an
+ * alarm clock, unasked, is worse than one that is quiet.
+ */
+const ALERT_LEVEL_HELP =
+  'How hard the reminder rings. Set ONLY when the user asked for it. "alarm" when they want it to ring like an alarm clock — they said alarm, wake me, ring loudly, it must not be missed ("תעשי שעון מעורר", "שיצלצל כמו שעון", "תעירי אותי", "אסור לי לפספס את זה"). "important" when they said it is important or should come through a Focus / do-not-disturb ("תזכורת חשובה", "שלא יתפספס בשקט"). "normal" only to turn a louder one back down. Omit it otherwise.';
+const ALERT_LEVEL_PROP = {
+  type: 'string',
+  enum: ['normal', 'important', 'alarm'],
+  description: ALERT_LEVEL_HELP,
+} as const;
+const alertLevelArg = z.enum(['normal', 'important', 'alarm']).optional();
+
 const CONFIRMED_TIGHT_HELP =
   'Set true ONLY when you already told the user this time is close to another event whose place is unknown and they explicitly said to book it anyway. Never set it on a first attempt.';
 
@@ -391,6 +405,7 @@ export const ACTION_TOOLS = [
             description:
               'Place that triggers the reminder (city, neighbourhood, or landmark). Set only when the user said something like "when I\'m near X" / "כשאהיה ב-X". Not for an event location.',
           },
+          alertLevel: ALERT_LEVEL_PROP,
           confirmedClash: { type: 'boolean', description: CONFIRMED_CLASH_HELP },
           confirmedPast: { type: 'boolean', description: CONFIRMED_PAST_HELP },
         },
@@ -412,6 +427,7 @@ export const ACTION_TOOLS = [
           title: { type: 'string', description: 'The new title, if it is changing.' },
           dueAt: { type: ['string', 'null'], description: 'ISO-8601 with offset, or null to clear.' },
           notes: { type: 'string' },
+          alertLevel: ALERT_LEVEL_PROP,
           confirmedClash: { type: 'boolean', description: CONFIRMED_CLASH_HELP },
           confirmedPast: { type: 'boolean', description: CONFIRMED_PAST_HELP },
           confirmedTime: { type: 'boolean', description: CONFIRMED_TIME_HELP },
@@ -1357,6 +1373,7 @@ export const ACTION_TOOLS = [
             description:
               'Where it happens, if the user said — a city, a place, an address. Used to work out whether they can get there in time from whatever is before it.',
           },
+          alertLevel: ALERT_LEVEL_PROP,
           confirmedTight: {
             type: 'boolean',
             description: CONFIRMED_TIGHT_HELP,
@@ -1384,6 +1401,7 @@ export const ACTION_TOOLS = [
           endsAt: { type: 'string' },
           note: { type: 'string' },
           location: { type: 'string', description: 'Where it happens, if that is changing.' },
+          alertLevel: ALERT_LEVEL_PROP,
           wholeSeries: { type: 'boolean', description: WHOLE_SERIES_HELP },
           confirmedTight: { type: 'boolean', description: CONFIRMED_TIGHT_HELP },
           confirmedClash: { type: 'boolean', description: CONFIRMED_CLASH_HELP },
@@ -1429,6 +1447,7 @@ const ARG_SCHEMAS = {
     notes: z.string().optional(),
     priority: z.enum(['Low', 'Medium', 'High']).optional(),
     locationHint: z.string().min(1).max(120).optional(),
+    alertLevel: alertLevelArg,
     confirmedClash: z.boolean().optional(),
     confirmedPast: z.boolean().optional(),
   }),
@@ -1438,6 +1457,7 @@ const ARG_SCHEMAS = {
     title: z.string().min(1).optional(),
     dueAt: z.union([isoString, z.null()]).optional(),
     notes: z.string().optional(),
+    alertLevel: alertLevelArg,
     confirmedClash: z.boolean().optional(),
     confirmedPast: z.boolean().optional(),
     confirmedTime: z.boolean().optional(),
@@ -1730,6 +1750,7 @@ const ARG_SCHEMAS = {
     endsAt: isoString.optional(),
     note: z.string().optional(),
     location: z.string().max(120).optional(),
+    alertLevel: alertLevelArg,
     confirmedTight: z.boolean().optional(),
     confirmedClash: z.boolean().optional(),
     confirmedPast: z.boolean().optional(),
@@ -1742,6 +1763,7 @@ const ARG_SCHEMAS = {
     endsAt: isoString.optional(),
     note: z.string().optional(),
     location: z.string().max(120).optional(),
+    alertLevel: alertLevelArg,
     wholeSeries: z.boolean().optional(),
     confirmedTight: z.boolean().optional(),
     confirmedClash: z.boolean().optional(),

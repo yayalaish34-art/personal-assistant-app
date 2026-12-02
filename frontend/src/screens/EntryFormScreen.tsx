@@ -23,11 +23,13 @@ import { useNavigation, useRoute, type RouteProp } from '@react-navigation/nativ
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import * as Haptics from 'expo-haptics';
 import { LinearGradient } from 'expo-linear-gradient';
-import { X, Check, CalendarDays, ListTodo, Trash2, Repeat } from 'lucide-react-native';
+import { X, Check, CalendarDays, ListTodo, Trash2, Repeat, Bell, BellRing, AlarmClock } from 'lucide-react-native';
 
 import { Screen, Button, Field, LitDisc } from '../components/ui';
 import { DateTimeField } from '../components/DateTimeField';
 import { api, uuid } from '../lib/api';
+import { alarmPermission, alarmsSupported, type AlarmPermission } from '../lib/alarms';
+import { ALERT_LEVELS, readAlertLevel, type AlertLevel } from '../lib/alertLevel';
 import { storage } from '../lib/storage';
 import { describeRecurrence, type SeriesScope } from '../lib/series';
 import { askSeriesScope } from '../lib/seriesUi';
@@ -147,6 +149,9 @@ function reminderLabel(minutes: number | null): string {
   return t('form.reminder.minutes', { minutes });
 }
 
+/** The glyph on each alert-level chip: a bell, a ringing bell, an alarm clock. */
+const LEVEL_ICONS = { normal: Bell, important: BellRing, alarm: AlarmClock } as const;
+
 export default function EntryFormScreen() {
   const navigation = useNavigation<Nav>();
   const { kind, id: editingId, date: startDay } = useRoute<Route>().params;
@@ -172,6 +177,10 @@ export default function EntryFormScreen() {
   const [address, setAddress] = useState('');
   /** Events only. Minutes ahead of the start to ring; null is no reminder. */
   const [reminder, setReminder] = useState<number | null>(DEFAULT_REMINDER);
+  /** How hard the reminder rings: an ordinary notification, a Time Sensitive one, or an alarm. */
+  const [alertLevel, setAlertLevel] = useState<AlertLevel>('normal');
+  /** The answer to the alarm permission, once "alarm" has been picked here. */
+  const [alarmAnswer, setAlarmAnswer] = useState<AlarmPermission | null>(null);
   /** Events only. Set when this event is one of a repeating series: how it repeats, in words. */
   const [repeatRule, setRepeatRule] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -292,6 +301,7 @@ export default function EntryFormScreen() {
           setBody(parsed.text);
           // The field when the task has one; older tasks keep it in the note.
           setPriority(row.priority ?? parsed.priority);
+          setAlertLevel(readAlertLevel(row.alertLevel));
           if (row.projectId || row.dependsOn?.length) {
             const { projects } = await api.listProjects();
             if (!active) return;
@@ -327,6 +337,7 @@ export default function EntryFormScreen() {
           setEndTime(toTimeStr(new Date(row.endsAt)));
           setAddress(row.location ?? '');
           setReminder(row.reminderMinutesBefore ?? null);
+          setAlertLevel(readAlertLevel(row.alertLevel));
           setRepeatRule(
             row.seriesId && row.recurrence ? describeRecurrence(row.recurrence, t, locale()) : null,
           );
@@ -380,6 +391,7 @@ export default function EntryFormScreen() {
             priority,
             startAt: startAt ?? null,
             dueAt: dueAt ?? null,
+            alertLevel,
             updatedAt,
           });
         } else {
@@ -390,6 +402,7 @@ export default function EntryFormScreen() {
             startAt,
             dueAt,
             updatedAt,
+            alertLevel,
             ...(priority ? { priority } : {}),
           });
         }
@@ -459,6 +472,7 @@ export default function EntryFormScreen() {
               startsAt,
               endsAt,
               reminderMinutesBefore: reminder,
+              alertLevel,
               updatedAt,
             },
             scope,
@@ -472,6 +486,7 @@ export default function EntryFormScreen() {
             startsAt,
             endsAt,
             reminderMinutesBefore: reminder,
+            alertLevel,
             updatedAt,
           });
         }
@@ -583,6 +598,33 @@ export default function EntryFormScreen() {
   // except a task's is the to-do mark rather than the tick, which beside the
   // save disc would read as a second way to save.
   const KindGlyph = isTask ? ListTodo : CalendarDays;
+
+  // The alert level only means something when there is a reminder to ring: a
+  // task with a due date, an event with a reminder.
+  const showLevel = isTask ? Boolean(date.trim()) : reminder !== null;
+  const canAlarm = alarmsSupported();
+  /** Picking "alarm" asks for the alarm permission there and then, with the reason on screen. */
+  const chooseLevel = (level: AlertLevel) => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    setAlertLevel(level);
+    if (level !== 'alarm' || !canAlarm) return;
+    void alarmPermission(true).then((answer) => {
+      setAlarmAnswer(answer);
+      if (answer === 'denied') {
+        Alert.alert(t('form.alertLevel.deniedTitle'), t('form.alertLevel.deniedBody'));
+      }
+    });
+  };
+  const levelHint =
+    alertLevel === 'alarm'
+      ? !canAlarm || alarmAnswer === 'unavailable'
+        ? t('form.alertLevel.alarmFallback')
+        : alarmAnswer === 'denied'
+          ? t('form.alertLevel.alarmDenied')
+          : t('form.alertLevel.alarmHint')
+      : alertLevel === 'important'
+        ? t('form.alertLevel.importantHint')
+        : t('form.alertLevel.normalHint');
 
   return (
     <Screen clearTabBar={false}>
@@ -896,6 +938,51 @@ export default function EntryFormScreen() {
           </Entrance>
         ) : null}
 
+        {/* ── How hard it rings ── An ordinary notification, an important one
+            (through a Focus), or an alarm (full screen, through silent mode).
+            Only where there is a reminder to ring. The line under the chips
+            says what the choice does — and, for an alarm this phone can't
+            set, that it will ring as important instead. */}
+        {showLevel ? (
+          <Entrance delay={at(isTask ? 7 : 8)} from={RISE}>
+            <Text style={[styles.label, align]}>{t('form.alertLevel')}</Text>
+            <View style={[styles.levelWrap, row]}>
+              {ALERT_LEVELS.map((level) => {
+                const active = alertLevel === level;
+                const Icon = LEVEL_ICONS[level];
+                return (
+                  <Pressable
+                    key={level}
+                    onPress={() => chooseLevel(level)}
+                    style={({ pressed }) => [
+                      styles.reminderChip,
+                      styles.levelChip,
+                      row,
+                      active && styles.reminderChipOn,
+                      pressed && styles.pressedDim,
+                    ]}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: active }}
+                    accessibilityLabel={t(`form.alertLevel.${level}`)}
+                  >
+                    <Icon
+                      size={15}
+                      strokeWidth={2.2}
+                      color={active ? colors.primaryText : colors.textMuted}
+                    />
+                    <Text style={[styles.reminderText, active && styles.reminderTextOn]}>
+                      {t(`form.alertLevel.${level}`)}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            <Text style={[styles.levelHint, align]} accessibilityLiveRegion="polite">
+              {levelHint}
+            </Text>
+          </Entrance>
+        ) : null}
+
         {/* ── Project (tasks that belong to one) ── read-only: which plan it is
             part of and what it still waits for. */}
         {isTask && projectInfo && (projectInfo.project || projectInfo.waitsFor.length > 0) ? (
@@ -1085,6 +1172,19 @@ const styles = themed(() =>
     reminderChipOn: { backgroundColor: NIGHT.blue[1], borderColor: NIGHT.blue[1] },
     reminderText: { ...font(600), fontSize: 14, color: colors.textMuted },
     reminderTextOn: { ...font(700), color: colors.primaryText },
+
+    // ── Alert level ──
+    /** Three chips that share the row, each with its glyph. */
+    levelWrap: { flexDirection: 'row', gap: 8 },
+    levelChip: { flex: 1, gap: 6, paddingHorizontal: 8 },
+    /** What the chosen level does, under the chips. */
+    levelHint: {
+      ...font(500),
+      fontSize: 13,
+      color: colors.textMuted,
+      marginTop: spacing.sm,
+      marginBottom: spacing.md,
+    },
 
     // ── Priority ──
     /**

@@ -97,6 +97,12 @@ async function ensurePermission(): Promise<boolean> {
  * in the title ("הגיע הזמן להתארגן לפגישה שלך עם אלירן"). Other languages
  * keep their own sentences, which put the name in the body.
  */
+/**
+ * Planzi's accent on Android: the app name and the small icon of every
+ * reminder take it (the "night and glass" design's blue). iOS draws its own.
+ */
+const ACCENT = Platform.OS === 'android' ? { color: '#8FC7FF' } : {};
+
 const namesMeeting = () => ['he', 'en'].includes(getLanguage());
 /** The meeting's name inside a sentence, for the {{for}} slot. */
 const forOf = (title: string) => forMeeting(title, getLanguage());
@@ -249,6 +255,7 @@ export async function scheduleReminder(input: {
         title: input.title,
         ...(input.body ? { body: input.body } : {}),
         sound: true,
+        ...ACCENT,
         // Through a Focus, and held on the lock screen. Needs the Time
         // Sensitive entitlement (app.json); without it iOS rings it as active.
         ...(level !== 'normal' ? { interruptionLevel: 'timeSensitive' as const } : {}),
@@ -666,6 +673,7 @@ export async function fireFreedTimeNotice(input: {
         title: t('notify.endedEarly'),
         body,
         sound: true,
+        ...ACCENT,
         ...(pick
           ? {
               categoryIdentifier: FREED_CATEGORY,
@@ -716,6 +724,7 @@ export async function refreshLateNudges(events: EventLike[]): Promise<void> {
         nextTitle: n.next.title,
       }),
       sound: true,
+      ...ACCENT,
       categoryIdentifier: LATE_CATEGORY,
       data: {
         kind: LATE_CATEGORY,

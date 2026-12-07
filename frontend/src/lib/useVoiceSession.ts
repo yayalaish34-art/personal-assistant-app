@@ -951,7 +951,9 @@ export function useVoiceSession(options: {
   const switchMode = useCallback(
     (next: ConversationMode) => {
       if (modeRef.current === next) return;
-      sessionRef.current?.hush();
+      // Off to the written chat mid-reply: her whole sentence stays on screen.
+      if (next === 'text') sessionRef.current?.settle();
+      else sessionRef.current?.hush();
       modeRef.current = next;
       setModeState(next);
       if (next === 'text') {

@@ -1305,7 +1305,7 @@ export const ACTION_TOOLS = [
           origin: {
             type: 'string',
             description:
-              'Where the trip starts, only when it is not where the phone is now: "home" or "work" for the addresses in their profile (in Hebrew "הבית", "העבודה" are fine too), or a place name / address as the user said it, in their language.',
+              'Where the trip starts, only when it is not where the phone is now: "home" or "work" for the addresses in their profile (in Hebrew "הבית", "העבודה" are fine too), or a place name / address as the user said it, in their language. Leave it out when the user did not clearly name a different starting point, or when you are not sure what you heard — the phone\'s position is the default, and you already know it.',
           },
           departAt: {
             type: 'string',
@@ -3825,6 +3825,8 @@ async function answerTravelCheck(
   const originText = typeof args.origin === 'string' ? args.origin.trim() : '';
   let origin: Point | null = null;
   let originLabel: string | null = null;
+  /** A starting point she passed that the map could not place, replaced by the phone's position. */
+  let originNotFound: string | null = null;
   if (originText) {
     const plain = originText.replace(/^מ(?=ה)/, '').trim();
     const isHome = /^(home|my home|ה?בית|הבית שלי)$/i.test(plain);
@@ -3844,9 +3846,17 @@ async function answerTravelCheck(
     if (latinPlaceInHebrew(text, input)) return hebrewPlaceRefusal(text);
     origin = await geocode(text);
     if (!origin) {
-      return JSON.stringify({ ok: false, error: `Could not find the starting point "${text}" on the map.` });
+      // Often a word she misheard ("רזמד") rather than a place the user named.
+      // The phone knows where it is: start from there and say so, instead of
+      // asking someone who just said "don't you know where I am?".
+      if (input.location && !isHome && !isWork) {
+        originNotFound = text;
+      } else {
+        return JSON.stringify({ ok: false, error: `Could not find the starting point "${text}" on the map.` });
+      }
+    } else {
+      originLabel = isHome ? 'home' : isWork ? 'work' : text;
     }
-    originLabel = isHome ? 'home' : isWork ? 'work' : text;
   } else if (!input.location) {
     return JSON.stringify({
       ok: false,
@@ -4002,9 +4012,17 @@ async function answerTravelCheck(
       : `This is a real ${modeWord} time for leaving now. Say it naturally, naming how they go.`;
   }
 
+  if (originNotFound) {
+    instruction =
+      `"${originNotFound}" is not on the map (probably a word you misheard), so this is from where the phone is now${input.location?.city ? `, ${input.location.city}` : ''}. ` +
+      'Give the answer from there right away, say in a few words that you worked it out from where they are now, and do NOT ask where they are leaving from. ' +
+      instruction;
+  }
+
   return JSON.stringify({
     ok: true,
     from: fromName,
+    ...(originNotFound ? { fromCurrentLocation: true, originNotFound } : {}),
     to: named ? `${named.title} (${place})` : destination,
     mode: modeWord,
     distanceKm: Math.round(km),
@@ -5539,28 +5557,29 @@ export function answerWeeklySummary(
   // Auto-push the weekly summary card so the device always has numbers to
   // render — this used to depend on the model remembering a second call,
   // which it sometimes dropped.
+  // The card is read on screen, so it is in the conversation's language.
+  const W = cardWords(input.language);
+  const cm = (n: number) => cardMoney(n, input.snapshot.currency, input.language);
   const weeklyStats = [
-    { label: 'Done', value: String(tasksDoneThisWeek.length) },
-    { label: 'Open', value: String(tasksOpenThisWeek.length) },
-    { label: 'Spent', value: amt(spent) },
+    { label: W.done, value: String(tasksDoneThisWeek.length) },
+    { label: W.open, value: String(tasksOpenThisWeek.length) },
+    { label: W.spent, value: cm(spent) },
     ...(income > 0
       ? [
-          { label: 'Earned', value: amt(income) },
-          { label: 'Balance', value: amt(income - spent) },
+          { label: W.earned, value: cm(income) },
+          { label: W.balance, value: cm(income - spent) },
         ]
       : []),
   ];
   const weeklyHighlights: string[] = [];
-  if (tasksDoneThisWeek.length > 0)
-    weeklyHighlights.push(`Finished ${tasksDoneThisWeek.length} this week`);
-  if (biggestCat)
-    weeklyHighlights.push(`Biggest spend: ${biggestCat[0]} ${amt(biggestCat[1])}`);
-  if (packedDays.length > 0) weeklyHighlights.push(`Packed: ${packedDays.join(', ')}`);
-  if (upcoming[0]) weeklyHighlights.push(`Next up: ${upcoming[0].title}`);
+  if (tasksDoneThisWeek.length > 0) weeklyHighlights.push(W.finishedWeek(tasksDoneThisWeek.length));
+  if (biggestCat) weeklyHighlights.push(W.biggest(biggestCat[0], cm(biggestCat[1])));
+  if (packedDays.length > 0) weeklyHighlights.push(W.packed(packedDays.map((d) => W.day(d, zone)).join(', ')));
+  if (upcoming[0]) weeklyHighlights.push(W.next(upcoming[0].title));
   actions.push({
     tool: 'present_summary',
     arguments: {
-      title: 'This week',
+      title: W.thisWeek,
       stats: weeklyStats,
       highlights: weeklyHighlights,
     },
@@ -6081,18 +6100,20 @@ export function answerEndOfDay(
   // Push the on-screen summary card directly so the device always has
   // something to render. The model's job is just to narrate; verbal-only
   // summaries were the stakeholder's "she just talks" complaint.
+  // The card is read on screen, so it is in the conversation's language
+  // (it used to say "Done today", "Tomorrow kicks off" to a Hebrew user).
+  const W = cardWords(input.language);
+  const cm = (n: number) => cardMoney(n, input.snapshot.currency, input.language);
   const summaryStats = [
-    { label: 'Done today', value: String(done.length) },
-    { label: 'Open', value: String(open.length) },
-    { label: 'Spent', value: amt(spent) },
-    ...(earned > 0 ? [{ label: 'Earned', value: amt(earned) }] : []),
+    { label: W.doneToday, value: String(done.length) },
+    { label: W.open, value: String(open.length) },
+    { label: W.spent, value: cm(spent) },
+    ...(earned > 0 ? [{ label: W.earned, value: cm(earned) }] : []),
   ];
   const summaryHighlights: string[] = [];
-  if (done.length > 0) summaryHighlights.push(`Finished ${done.length} today`);
+  if (done.length > 0) summaryHighlights.push(W.finishedToday(done.length));
   if (open.length > 0) {
-    summaryHighlights.push(
-      `${open.length} open: ${open.slice(0, 2).map((t) => t.title).join(', ')}`,
-    );
+    summaryHighlights.push(W.openList(open.length, open.slice(0, 2).map((t) => t.title).join(', ')));
   }
   if (tomorrowFirst) {
     const hhmm = new Intl.DateTimeFormat('en-GB', {
@@ -6101,12 +6122,12 @@ export function answerEndOfDay(
       minute: '2-digit',
       hour12: false,
     }).format(new Date(tomorrowFirst.startsAt));
-    summaryHighlights.push(`Tomorrow kicks off ${hhmm} — ${tomorrowFirst.title}`);
+    summaryHighlights.push(W.tomorrow(hhmm, tomorrowFirst.title));
   }
   actions.push({
     tool: 'present_summary',
     arguments: {
-      title: 'Today',
+      title: W.today,
       stats: summaryStats,
       highlights: summaryHighlights,
     },
@@ -7267,6 +7288,40 @@ function clashPlanInstruction(
     'Change nothing the plan does not name and never invent entries. Everything waits on the approval card until the user approves it all. The other `alternatives` are on screen if the user prefers another time.',
   );
   return parts.join(' ');
+}
+
+
+/** The words on the day and week summary cards, in the conversation's language. */
+function cardWords(language: string) {
+  const he = language === 'he';
+  return {
+    today: he ? 'היום' : 'Today',
+    thisWeek: he ? 'השבוע' : 'This week',
+    doneToday: he ? 'בוצע היום' : 'Done today',
+    done: he ? 'בוצע' : 'Done',
+    open: he ? 'פתוחות' : 'Open',
+    spent: he ? 'הוצאות' : 'Spent',
+    earned: he ? 'הכנסות' : 'Earned',
+    balance: he ? 'מאזן' : 'Balance',
+    finishedToday: (n: number) => (he ? (n === 1 ? 'סיימת משימה אחת היום' : `סיימת ${n} משימות היום`) : `Finished ${n} today`),
+    finishedWeek: (n: number) => (he ? (n === 1 ? 'סיימת משימה אחת השבוע' : `סיימת ${n} משימות השבוע`) : `Finished ${n} this week`),
+    openList: (n: number, titles: string) => (he ? `${n === 1 ? 'משימה אחת פתוחה' : `${n} משימות פתוחות`}: ${titles}` : `${n} open: ${titles}`),
+    tomorrow: (hhmm: string, title: string) => (he ? `מחר מתחילים ב-${hhmm} — ${title}` : `Tomorrow kicks off ${hhmm} — ${title}`),
+    biggest: (cat: string, sum: string) => (he ? `ההוצאה הגדולה: ${cat} ${sum}` : `Biggest spend: ${cat} ${sum}`),
+    packed: (days: string) => (he ? `ימים עמוסים: ${days}` : `Packed: ${days}`),
+    next: (title: string) => (he ? `הבא בתור: ${title}` : `Next up: ${title}`),
+    day: (date: string, zone: string) =>
+      new Intl.DateTimeFormat(he ? 'he-IL' : 'en-US', { timeZone: zone, weekday: 'long', day: 'numeric', month: 'numeric' }).format(
+        new Date(`${date}T12:00:00Z`),
+      ),
+  };
+}
+
+/** An amount on a card: "₪120" for shekels in Hebrew, "120 ILS" otherwise. */
+function cardMoney(n: number, currency: string | null | undefined, language: string): string {
+  const v = Math.round(n * 100) / 100;
+  if (currency === 'ILS' && language === 'he') return `₪${v.toLocaleString('he-IL')}`;
+  return currency ? `${v} ${currency}` : String(v);
 }
 
 /** Titles are compared as a person would hear them, not byte for byte. */

@@ -78,6 +78,12 @@ class FakeSocket {
     const msg = JSON.parse(raw);
     this.sent.push(msg);
     if (msg.setup) this.push({ setupComplete: {} });
+    if (msg.realtimeInput?.text === 'ארוך') {
+      // A reply still on its way: three seconds of voice, the words, no end yet.
+      this.push({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: 'A'.repeat(192_000) } }] } } });
+      this.push({ serverContent: { outputTranscription: { text: 'אלמוג, מחר יש לך שלוש פגישות ואימון בערב.' } } });
+      return;
+    }
     if (msg.realtimeInput?.text) {
       // Her reply: audio and its transcript, then the turn ends.
       this.push({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: 'AAAA' } }] } } });
@@ -145,6 +151,30 @@ describe('the written chat and the spoken conversation', () => {
     const sock = FakeSocket.last!;
     expect(sock.sent.some((m) => m.realtimeInput?.text === 'מה יש לי מחר?')).toBe(true);
     expect(sock.sent.some((m) => m.realtimeInput?.audio)).toBe(false);
+    await session.close();
+  });
+
+  it('going over to writing mid-reply keeps her whole sentence (not "אלמוג,…")', async () => {
+    const { LiveSession } = await import('../../frontend/src/lib/geminiLive.js');
+    const { cb, replies } = callbacks();
+    const session = await LiveSession.start(ticket, cb as never, 'he');
+    session.sendText('ארוך');
+    await settle();
+    session.settle();
+    expect(replies.at(-1)).toEqual({ text: 'אלמוג, מחר יש לך שלוש פגישות ואימון בערב.', state: 'done' });
+    await session.close();
+  });
+
+  it('…whereas being talked over still trims to what was heard', async () => {
+    const { LiveSession } = await import('../../frontend/src/lib/geminiLive.js');
+    const { cb, replies } = callbacks();
+    const session = await LiveSession.start(ticket, cb as never, 'he');
+    session.sendText('ארוך');
+    await settle();
+    session.hush();
+    const last = replies.at(-1)!;
+    expect(last.state).toBe('cut');
+    expect(last.text.length).toBeLessThan('אלמוג, מחר יש לך שלוש פגישות ואימון בערב.'.length);
     await session.close();
   });
 

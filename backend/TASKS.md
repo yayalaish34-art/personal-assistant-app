@@ -1250,3 +1250,19 @@ Design chosen on 02.12 (direction 1, "לילה וזכוכית").
 - Tests: `leave-activity.test.ts`, `leave-activity-layout.test.ts`.
 - Remains: a device build to see it on the lock screen, and to confirm the
   card's buttons reach the app when it is closed.
+
+### T19 — Device test 07.12: travel origin, Hebrew summary cards, cut-off replies
+DONE (branch `claude/planzi-round-4-tests-89brqo`; device check pending)
+
+- check_travel: a starting point the map cannot place (a misheard "רזמד")
+  falls back to the phone's position, said so, with no question; the tool
+  description says to leave `origin` out unless clearly named.
+- End-of-day and weekly summary cards: labels and highlights in the
+  conversation's language, shekels as ₪ (they were hard-coded English).
+- Replies cut after a word by room noise or her own voice: Gemini's voice
+  detector now needs real speech to start a turn (START_SENSITIVITY_LOW,
+  prefixPaddingMs 300). The user talking over her still interrupts.
+- Going over to the written chat mid-reply keeps her whole sentence
+  (`LiveSession.settle`), instead of trimming it to what was heard.
+- Not changed: "אני אוכל" is gender-neutral Hebrew (future tense), not a slip.
+- Tests: `round6-fixes.test.ts`, `chat-mode.test.ts` (+2).

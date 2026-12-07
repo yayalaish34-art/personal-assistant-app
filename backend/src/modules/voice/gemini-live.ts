@@ -186,7 +186,10 @@ export function liveSetup(input: {
     generationConfig: {
       responseModalities: ['AUDIO'],
       speechConfig: {
+        // The voice and its language travel together: a language with no
+        // voice beside it falls back to Google's default voice.
         voiceConfig: { prebuiltVoiceConfig: { voiceName: config.GEMINI_LIVE_VOICE } },
+        ...(config.GEMINI_LIVE_SPEECH_LOCALE ? { languageCode: config.GEMINI_LIVE_SPEECH_LOCALE } : {}),
       },
       ...(config.GEMINI_LIVE_THINKING
         ? { thinkingConfig: { thinkingLevel: config.GEMINI_LIVE_THINKING } }

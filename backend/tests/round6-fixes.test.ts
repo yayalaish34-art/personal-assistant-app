@@ -24,6 +24,7 @@ import {
   type VoiceTurnInput,
 } from '../src/modules/voice/agent.js';
 import { liveSetup } from '../src/modules/voice/gemini-live.js';
+import { config } from '../src/config.js';
 
 const KIRYON = { lat: 32.837, lng: 35.088 };
 
@@ -136,5 +137,23 @@ describe('3. noise does not cut her off', () => {
     });
     // The user talking over her still interrupts her.
     expect(setup.realtimeInputConfig.activityHandling).toBe('START_OF_ACTIVITY_INTERRUPTS');
+  });
+});
+
+describe('4. the voice\'s language (her voice sometimes switched to another)', () => {
+  it('unset: nothing new is sent, exactly as before', () => {
+    const saved = config.GEMINI_LIVE_SPEECH_LOCALE;
+    (config as any).GEMINI_LIVE_SPEECH_LOCALE = undefined;
+    const speech = (liveSetup({ prompt: 'x', language: 'he' }) as any).generationConfig.speechConfig;
+    expect(speech).toEqual({ voiceConfig: { prebuiltVoiceConfig: { voiceName: config.GEMINI_LIVE_VOICE } } });
+    (config as any).GEMINI_LIVE_SPEECH_LOCALE = saved;
+  });
+  it('set to he-IL: Hebrew goes with the voice, never without it', () => {
+    const saved = config.GEMINI_LIVE_SPEECH_LOCALE;
+    (config as any).GEMINI_LIVE_SPEECH_LOCALE = 'he-IL';
+    const speech = (liveSetup({ prompt: 'x', language: 'he' }) as any).generationConfig.speechConfig;
+    expect(speech.languageCode).toBe('he-IL');
+    expect(speech.voiceConfig.prebuiltVoiceConfig.voiceName).toBe(config.GEMINI_LIVE_VOICE);
+    (config as any).GEMINI_LIVE_SPEECH_LOCALE = saved;
   });
 });

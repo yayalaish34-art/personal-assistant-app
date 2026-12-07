@@ -174,6 +174,16 @@ export function liveFunctionDeclarations(): Record<string, unknown>[] {
   }));
 }
 
+/** The voice's locale for the app's language ("he" → "he-IL"); none for a language not listed. */
+const SPEECH_LOCALES: Record<string, string> = {
+  he: 'he-IL', en: 'en-US', ar: 'ar-EG', ru: 'ru-RU', fr: 'fr-FR', es: 'es-US', de: 'de-DE', it: 'it-IT',
+  pt: 'pt-BR', nl: 'nl-NL', pl: 'pl-PL', ro: 'ro-RO', tr: 'tr-TR', uk: 'uk-UA', hi: 'hi-IN', bn: 'bn-BD',
+  id: 'id-ID', ja: 'ja-JP', ko: 'ko-KR', th: 'th-TH', vi: 'vi-VN', zh: 'cmn-CN', el: 'el-GR', fa: 'fa-IR', sv: 'sv-SE',
+};
+export function speechLocale(language: string): string | undefined {
+  return SPEECH_LOCALES[language];
+}
+
 /** The setup message for one conversation — what the token locks in. */
 export function liveSetup(input: {
   prompt: string;
@@ -189,7 +199,10 @@ export function liveSetup(input: {
         // The voice and its language travel together: a language with no
         // voice beside it falls back to Google's default voice.
         voiceConfig: { prebuiltVoiceConfig: { voiceName: config.GEMINI_LIVE_VOICE } },
-        ...(config.GEMINI_LIVE_SPEECH_LOCALE ? { languageCode: config.GEMINI_LIVE_SPEECH_LOCALE } : {}),
+        // Left out, Google tunes every prebuilt voice to American English; a
+        // Kore tuned to English and speaking Hebrew sometimes came out in
+        // another, male-sounding voice for a whole reply (device test 07.12).
+        ...(speechLocale(input.language) ? { languageCode: speechLocale(input.language) } : {}),
       },
       ...(config.GEMINI_LIVE_THINKING
         ? { thinkingConfig: { thinkingLevel: config.GEMINI_LIVE_THINKING } }

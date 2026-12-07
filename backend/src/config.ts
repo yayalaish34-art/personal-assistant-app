@@ -98,17 +98,6 @@ export const configSchema = z.object({
   // One of the prebuilt voices (the same set as Gemini TTS). Kore is a calm
   // female voice; she speaks of herself in the feminine.
   GEMINI_LIVE_VOICE: z.string().trim().min(1).default('Kore'),
-  // The accent the prebuilt voice is tuned to, as a BCP-47 locale ("he-IL").
-  // Left out, Google tunes every prebuilt voice to American English — speaking
-  // Hebrew with an English-tuned Kore is the likely reason she sometimes came
-  // out in another, male-sounding voice for a whole reply (device test 07.12).
-  // Unset sends nothing, as before: turn it on per environment, and take it
-  // off again without a deploy if a model refuses it.
-  GEMINI_LIVE_SPEECH_LOCALE: z
-    .string()
-    .trim()
-    .regex(/^[a-z]{2,3}-[A-Z]{2}$/)
-    .optional(),
   // minimal | low | medium | high, for the 3.1 model (it defaults to minimal,
   // the fastest). Unset sends nothing: 3.8 refuses the setting outright.
   GEMINI_LIVE_THINKING: z.enum(['minimal', 'low', 'medium', 'high']).optional(),

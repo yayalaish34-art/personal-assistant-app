@@ -141,19 +141,14 @@ describe('3. noise does not cut her off', () => {
 });
 
 describe('4. the voice\'s language (her voice sometimes switched to another)', () => {
-  it('unset: nothing new is sent, exactly as before', () => {
-    const saved = config.GEMINI_LIVE_SPEECH_LOCALE;
-    (config as any).GEMINI_LIVE_SPEECH_LOCALE = undefined;
-    const speech = (liveSetup({ prompt: 'x', language: 'he' }) as any).generationConfig.speechConfig;
-    expect(speech).toEqual({ voiceConfig: { prebuiltVoiceConfig: { voiceName: config.GEMINI_LIVE_VOICE } } });
-    (config as any).GEMINI_LIVE_SPEECH_LOCALE = saved;
-  });
-  it('set to he-IL: Hebrew goes with the voice, never without it', () => {
-    const saved = config.GEMINI_LIVE_SPEECH_LOCALE;
-    (config as any).GEMINI_LIVE_SPEECH_LOCALE = 'he-IL';
+  it('a Hebrew conversation: he-IL goes with the Kore voice', () => {
     const speech = (liveSetup({ prompt: 'x', language: 'he' }) as any).generationConfig.speechConfig;
     expect(speech.languageCode).toBe('he-IL');
     expect(speech.voiceConfig.prebuiltVoiceConfig.voiceName).toBe(config.GEMINI_LIVE_VOICE);
-    (config as any).GEMINI_LIVE_SPEECH_LOCALE = saved;
+  });
+  it('English: en-US; a language not listed sends no locale (the voice alone, as before)', () => {
+    expect((liveSetup({ prompt: 'x', language: 'en' }) as any).generationConfig.speechConfig.languageCode).toBe('en-US');
+    const other = (liveSetup({ prompt: 'x', language: 'xx' }) as any).generationConfig.speechConfig;
+    expect(other).toEqual({ voiceConfig: { prebuiltVoiceConfig: { voiceName: config.GEMINI_LIVE_VOICE } } });
   });
 });

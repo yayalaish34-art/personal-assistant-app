@@ -204,6 +204,14 @@ export function liveSetup(input: {
       automaticActivityDetection: {
         endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
         silenceDurationMs: 800,
+        // Starting is the other way round. At the default, a cough, the room
+        // or her own voice coming back from the speaker counted as the user
+        // talking: she was cut off after one word ("אל…", "אלמוג,…"), said
+        // sorry for not catching it, and was cut off again (device test 07.12).
+        // Low sensitivity and a third of a second of real speech before it
+        // counts: the user can still talk over her, noise can't.
+        startOfSpeechSensitivity: 'START_SENSITIVITY_LOW',
+        prefixPaddingMs: 300,
       },
       // The default, said out loud: the user talking cuts her off.
       activityHandling: 'START_OF_ACTIVITY_INTERRUPTS',

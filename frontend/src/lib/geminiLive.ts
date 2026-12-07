@@ -685,6 +685,20 @@ export class LiveSession {
   }
 
   /**
+   * Stops her voice but keeps her words: the reply so far is written out in
+   * full, not trimmed to what was heard. For going over to the written chat
+   * in the middle of a reply — the user is about to read it, not hear it.
+   */
+  settle(): void {
+    if (this.replyOpen) {
+      this.discard = this.serverTurn;
+      this.endReply('done');
+    }
+    this.flush();
+    this.setPhase('listening');
+  }
+
+  /**
    * Stops sending the mic while the user types, and starts again after.
    * Muting mid-sentence tells Google the audio has paused, so its detector
    * closes the turn rather than waiting on a stream that went quiet.
